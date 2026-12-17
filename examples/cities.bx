@@ -1,0 +1,27 @@
+# Creates a table, adds Quebec cities, and reads them back.
+#   cd examples && binx run cities.bx
+# Set DATABASE_URL first, like postgres://user:password@localhost:5432/shop
+import env
+import postgres
+
+fn main() {
+  let url = env.get("DATABASE_URL") ?? "postgres://postgres@localhost:5432/postgres"
+  match setup(url) {
+    err(e) -> print(e.message)
+    ok -> {}
+  }
+}
+
+fn setup(url: String) -> ! {
+  let db = postgres.connect(url)?
+  db.run("create table if not exists cities (name text primary key, population int)")?
+  db.run("begin")?
+  for city in [["Montreal", "1762949"], ["Quebec", "549459"], ["Laval", "438366"]] {
+    db.exec("insert into cities values ($1, $2) on conflict (name) do update set population = $2", [city[0], city[1]])?
+  }
+  db.run("commit")?
+  for row in db.query("select name, population from cities where population > $1 order by population desc", ["500000"])? {
+    print("{row.string("name") ?? "?"}: {row.int("population") ?? 0}")
+  }
+  db.close()
+}

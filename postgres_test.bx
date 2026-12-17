@@ -1,0 +1,357 @@
+# Tests against a real PostgreSQL: run them with ./test.sh, which starts one
+# in Docker on 127.0.0.1:55432.
+
+import net
+import postgres
+
+fn url(user: String, password: String, extra: String) -> String {
+  "postgres://{user}:{password}@127.0.0.1:55432/shop{extra}"
+}
+
+fn connected(u: String) -> String {
+  match postgres.connect(u) {
+    err(e) -> e.message
+    ok(db) -> {
+      let who = match db.query("select current_user as me, ssl from pg_stat_ssl where pid = pg_backend_pid()", []) {
+        err(e) -> e.message
+        ok(rows) -> "{rows[0].string("me") ?? "?"} tls={rows[0].bool("ssl") ?? false}"
+      }
+      db.close()
+      who
+    }
+  }
+}
+
+fn db() -> postgres.Conn {
+  match postgres.connect(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=disable")) {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn error_of(r: List[postgres.Row]!) -> String {
+  match r {
+    ok(_) -> "no error"
+    err(e) -> e.message
+  }
+}
+
+fn count_error(r: Int!) -> String {
+  match r {
+    ok(n) -> "ok: {n}"
+    err(e) -> e.message
+  }
+}
+
+fn must(r: Int!) {
+  match r {
+    ok(_) -> {}
+    err(e) -> panic(e.message)
+  }
+}
+
+fn rows(c: postgres.Conn, sql: String, params: List[String?]) -> List[postgres.Row] {
+  match c.query(sql, params) {
+    err(e) -> panic(e.message)
+    ok(r) -> r
+  }
+}
+
+# ------------------------------------------------------------ logging in
+
+fn test_every_login_method() {
+  let ca = "&sslrootcert=testdata/ca.pem"
+  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=disable")), "scram_user tls=false")
+  assert_eq(connected(url("md5_user", "md5%20secret", "?sslmode=disable")), "md5_user tls=false")
+  assert_eq(connected(url("clear_user", "clear%20secret", "?sslmode=disable")), "clear_user tls=false")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/shop?sslmode=disable"), "trust_user tls=false")
+  assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=require{ca}")), "tls_only tls=true")
+  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslrootcert=testdata/ca.pem")), "scram_user tls=true")
+  assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=verify-full{ca}")), "tls_only tls=true")
+  assert_eq(connected("postgresql://trust_user@[::1]:55432/shop?sslmode=disable").starts_with("trust_user") or connected("postgresql://trust_user@[::1]:55432/shop?sslmode=disable").contains("connection refused"), true)
+}
+
+fn test_login_failures() {
+  assert_eq(connected(url("scram_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"scram_user\" [28P01]")
+  assert_eq(connected(url("md5_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"md5_user\" [28P01]")
+  assert_eq(connected(url("clear_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"clear_user\" [28P01]")
+  assert_eq(connected("postgres://scram_user@127.0.0.1:55432/shop?sslmode=disable"), "postgres: the server asks scram_user's password, and the address has none (postgres://user:password@...)")
+  assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=disable")), "postgres: pg_hba.conf rejects connection for host \"192.168.65.1\", user \"tls_only\", database \"shop\", no encryption [28000]".replace("192.168.65.1", host_seen()))
+  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/nowhere?sslmode=disable"), "postgres: database \"nowhere\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:1/shop"), "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
+}
+
+# The address the server sees the tests coming from (Docker's gateway).
+fn host_seen() -> String {
+  let c = db()
+  let r = rows(c, "select host(inet_client_addr()) as h", [])
+  c.close()
+  r[0].string("h") ?? "?"
+}
+
+fn test_certificates_are_checked() {
+  # Without the test certificate authority, the server's certificate isn't
+  # trusted: prefer doesn't fall back to plain text on a bad certificate.
+  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
+  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=require&sslrootcert=testdata/stranger-ca.pem")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
+  assert_eq(connected(url("scram_user", "x", "?sslrootcert=testdata/missing.pem")), "postgres: could not read the certificate authorities \"testdata/missing.pem\": no such file")
+}
+
+fn test_addresses() {
+  assert_eq(connected("mysql://a@b/c"), "postgres: the address must start with postgres://, like postgres://user:password@localhost:5432/shop")
+  assert_eq(connected("postgres://localhost/shop"), "postgres: the address needs a user: postgres://user:password@host/database")
+  assert_eq(connected("postgres://a@localhost:99999/shop"), "postgres: the port in the address must be a number from 1 to 65535")
+  assert_eq(connected("postgres://a@localhost:x/shop"), "postgres: the port in the address must be a number from 1 to 65535")
+  assert_eq(connected("postgres://a@[::1]:0/shop"), "postgres: the port in the address must be a number from 1 to 65535")
+  assert_eq(connected("postgres://a@localhost/shop?sslmode=maybe"), "postgres: sslmode must be disable, prefer or require, not \"maybe\"")
+  assert_eq(connected("postgres://a@localhost/shop?timeout=5"), "postgres: unknown setting \"timeout\" in the address (known: sslmode, sslrootcert)")
+  assert_eq(connected("postgres://a@localhost/shop?sslmode"), "postgres: sslmode must be disable, prefer or require, not \"\"")
+  # Defaults: localhost, port 5432, the database named after the user.
+  assert_eq(connected("postgres://trust_user@:1?sslmode=disable"), "postgres: could not connect to localhost:1: connection refused (nothing is listening on that port)")
+  assert_eq(connected("postgres://trust_user:@127.0.0.1:55432?sslmode=disable"), "postgres: database \"trust_user\" does not exist [3D000]")
+  # Escapes that aren't %XX stay as they are.
+  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/sh%zzop%?sslmode=disable"), "postgres: database \"sh%zzop%\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/%FF?sslmode=disable"), "postgres: database \"%FF\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/caf%c3%a9?sslmode=disable"), "postgres: database \"café\" does not exist [3D000]")
+}
+
+# ------------------------------------------------------------ queries
+
+fn test_values_types_and_nulls() {
+  let c = db()
+  let r = rows(c, "select $1::text as city, $2::int as n, $3::float8 as f, $4::numeric as price, $5::bool as yes, $6::text as nothing", ["Montréal", "42", "2.5", "19.99", "true", none])
+  assert_eq(r.len(), 1)
+  let row = r[0]
+  assert_eq(row.string("city") ?? "", "Montréal")
+  assert_eq(row.int("n") ?? 0, 42)
+  assert_eq(row.float("f") ?? 0.0, 2.5)
+  assert_eq("{row.decimal("price") ?? 0}", "19.99")
+  assert_eq(row.bool("yes") ?? false, true)
+  assert_eq(row.string("nothing") ?? "null", "null")
+  assert_eq(row.int("nothing") ?? -1, -1)
+  assert_eq(row.float("nothing") ?? -1.0, -1.0)
+  assert_eq("{row.decimal("nothing") ?? 7}", "7")
+  assert_eq(row.bool("nothing") ?? true, true)
+  assert_eq(row.columns_of().join(","), "city,n,f,price,yes,nothing")
+  # A value can never change what the SQL does.
+  let sneaky = rows(c, "select $1::text as v", ["x'; drop table users; --"])
+  assert_eq(sneaky[0].string("v") ?? "", "x'; drop table users; --")
+  c.close()
+}
+
+fn test_tables_rows_and_counts() {
+  let c = db()
+  assert_eq(count_error(c.run("drop table if exists cities; create table cities (id serial primary key, name text unique not null, province text, population int)")), "ok: 0")
+  assert_eq(count_error(c.exec("insert into cities (name, province, population) values ($1, $2, $3), ($4, $5, $6)", ["Montreal", "QC", "1762949", "Quebec", "QC", "549459"])), "ok: 2")
+  assert_eq(count_error(c.exec("insert into cities (name, province) values ($1, $2)", ["Laval", none])), "ok: 1")
+  assert_eq(count_error(c.exec("update cities set population = population + 1 where province = $1", ["QC"])), "ok: 2")
+  let r = rows(c, "select name, population from cities order by id", [])
+  assert_eq(r.len(), 3)
+  assert_eq("{r[0].string("name") ?? ""} {r[0].int("population") ?? 0}", "Montreal 1762950")
+  assert_eq(r[2].int("population") ?? -1, -1)
+  assert_eq(rows(c, "select * from cities where name = $1", ["Toronto"]).len(), 0)
+  assert_eq(count_error(c.exec("delete from cities where province is null", [])), "ok: 1")
+  # Transactions are plain SQL.
+  assert_eq(count_error(c.run("begin")), "ok: 0")
+  assert_eq(count_error(c.exec("delete from cities", [])), "ok: 2")
+  assert_eq(count_error(c.run("rollback")), "ok: 0")
+  assert_eq(rows(c, "select count(*) as n from cities", [])[0].int("n") ?? 0, 2)
+  # A big result arrives in many pieces.
+  let many = rows(c, "select g as n, repeat('x', 100) as pad from generate_series(1, 20000) g", [])
+  assert_eq(many.len(), 20000)
+  assert_eq(many[19999].int("n") ?? 0, 20000)
+  assert_eq(count_error(c.run("drop table cities")), "ok: 0")
+  c.close()
+}
+
+fn test_errors_from_the_server() {
+  let c = db()
+  must(c.run("drop table if exists people; create table people (email text unique)"))
+  must(c.exec("insert into people values ($1)", ["ana@example.com"]))
+  assert_eq(count_error(c.exec("insert into people values ($1)", ["ana@example.com"])), "postgres: duplicate key value violates unique constraint \"people_email_key\". Key (email)=(ana@example.com) already exists. [23505]")
+  assert_eq(error_of(c.query("selec 1", [])), "postgres: syntax error at or near \"selec\" (at character 1 of the SQL) [42601]")
+  assert_eq(error_of(c.query("select nope from people", [])), "postgres: column \"nope\" does not exist (at character 8 of the SQL) [42703]")
+  assert_eq(error_of(c.query("select $1::int", ["abc"])), "postgres: invalid input syntax for type integer: \"abc\" [22P02]")
+  assert_eq(count_error(c.run("select 1/0")), "postgres: division by zero [22012]")
+  assert_eq(count_error(c.run("select * from nowhere")).starts_with("postgres: relation \"nowhere\" does not exist"), true)
+  assert_eq(error_of(c.query("select 1 as x", ["extra"])), "postgres: bind message supplies 1 parameters, but prepared statement \"\" requires 0 [08P01]")
+  assert_eq(error_of(c.query("select 1", list_of(70000))), "postgres: at most 65535 values in one statement, got 70000")
+  # The connection still works after an error.
+  assert_eq(rows(c, "select 1 as one", [])[0].int("one") ?? 0, 1)
+  assert_eq(count_error(c.run("")), "ok: 0")
+  must(c.run("drop table people"))
+  c.close()
+  # And reports when it is closed.
+  assert_eq(error_of(c.query("select 1", [])), "postgres: the connection is closed")
+  assert_eq(count_error(c.run("select 1")), "postgres: the connection is closed")
+}
+
+fn list_of(n: Int) -> List[String?] {
+  var xs: List[String?] = []
+  for _ in 0..n {
+    xs.push("x")
+  }
+  xs
+}
+
+fn test_raised_hints_and_notices() {
+  let c = db()
+  let sql = "do $$ begin raise notice 'just saying'; raise exception 'no stock' using detail = 'item 7', hint = 'order more', errcode = 'P0001'; end $$"
+  assert_eq(count_error(c.run(sql)), "postgres: no stock. item 7. Hint: order more [P0001]")
+  c.close()
+}
+
+# test-panic: postgres: column "word" holds "abc", not an Int
+fn test_reading_rows_wrongly_stops_the_program() {
+  # Asking for a column that isn't there, or a type it doesn't hold, is a
+  # bug in the program: it stops with what went wrong.
+  let c = db()
+  let r = rows(c, "select 'abc' as word", [])
+  c.close()
+  r[0].int("word")
+}
+
+# test-panic: postgres: no column "c" in this row (its columns: a, b)
+fn test_missing_column() {
+  let c = db()
+  let r = rows(c, "select 1 as a, 2 as b", [])
+  c.close()
+  r[0].string("c")
+}
+
+# test-panic: postgres: column "v" holds "x", not a Float
+fn test_wrong_float() {
+  let c = db()
+  let r = rows(c, "select 'x' as v", [])
+  c.close()
+  r[0].float("v")
+}
+
+# test-panic: postgres: column "v" holds "x", not a Decimal
+fn test_wrong_decimal() {
+  let c = db()
+  let r = rows(c, "select 'x' as v", [])
+  c.close()
+  r[0].decimal("v")
+}
+
+# test-panic: postgres: column "v" holds "yes", not a Bool
+fn test_wrong_bool() {
+  let c = db()
+  let r = rows(c, "select 'yes' as v", [])
+  c.close()
+  r[0].bool("v")
+}
+
+# ------------------------------------------------------------ odd servers
+#
+# A real PostgreSQL never does these, but a broken server, a proxy or an
+# attacker might: each must end in a clear error, never a crash or a hang.
+
+# A pretend server: for each of `answers`, reads a message from the client
+# and sends it; an empty answer closes the connection at once instead.
+fn fake(l: net.Listener, answers: List[Bytes]) {
+  match l.accept() {
+    none -> {}
+    some(c) -> {
+      for a in answers {
+        if a.len() == 0 {
+          c.close()
+          return
+        }
+        c.read_bytes()
+        c.write_bytes(a)
+      }
+      c.read_bytes()
+      c.close()
+    }
+  }
+}
+
+# Connects through a pretend server and gives the error, or "connected".
+fn against(port: Int, extra: String, answers: List[Bytes]) -> String {
+  match net.listen(port) {
+    none -> "port {port} is taken"
+    some(l) -> {
+      spawn fake(l, answers)
+      let result = match postgres.connect("postgres://ana:secret@127.0.0.1:{port}/shop{extra}") {
+        err(e) -> e.message
+        ok(c) -> {
+          let after = match c.query("select 1", []) {
+            err(e) -> e.message
+            ok(_) -> "query ok"
+          }
+          c.close()
+          "connected, then {after}"
+        }
+      }
+      l.close_listener()
+      result
+    }
+  }
+}
+
+fn auth(code: Int, rest: Bytes) -> Bytes {
+  postgres.message(82, postgres.int32(code) + rest)
+}
+
+fn ready() -> Bytes {
+  postgres.message(90, "I".to_bytes())
+}
+
+fn nothing() -> Bytes {
+  "".to_bytes()
+}
+
+fn test_servers_without_tls() {
+  assert_eq(against(55501, "?sslmode=require", ["N".to_bytes()]), "postgres: the server at 127.0.0.1:55501 doesn't accept TLS, and sslmode=require asks for it")
+  assert_eq(against(55502, "", ["N".to_bytes(), auth(0, nothing()) + ready(), nothing()]), "connected, then postgres: the server closed the connection")
+  assert_eq(against(55503, "", ["SX".to_bytes()]), "postgres: the server at 127.0.0.1:55503 didn't answer the TLS request as PostgreSQL does")
+  assert_eq(against(55504, "", [nothing()]), "postgres: the server at 127.0.0.1:55504 didn't answer the TLS request as PostgreSQL does")
+}
+
+fn test_odd_logins() {
+  let off = "?sslmode=disable"
+  assert_eq(against(55511, off, [auth(7, nothing())]), "postgres: the server asks for a login method BinX doesn't support (code 7): use scram-sha-256, md5 or password in pg_hba.conf")
+  assert_eq(against(55512, off, [auth(10, postgres.cstr("SCRAM-SHA-256-PLUS") + postgres.zero())]), "postgres: the server offers no login method BinX knows (SCRAM-SHA-256-PLUS)")
+  assert_eq(against(55513, off, [auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()), auth(11, "r=someone-else,i=4096".to_bytes())]), "postgres: the server's SCRAM answer is not valid")
+  assert_eq(against(55514, off, [nothing()]), "postgres: the server closed the connection")
+  assert_eq(against(55515, off, ["R".to_bytes() + postgres.int32(2)]), "postgres: the server sent a malformed message")
+  assert_eq(against(55516, off, [auth(0, nothing()), nothing()]), "postgres: the server closed the connection")
+  let full = postgres.message(69, "SFATAL".to_bytes() + postgres.zero() + "C53300".to_bytes() + postgres.zero() + "Msorry, too many clients already".to_bytes() + postgres.zero() + postgres.zero())
+  assert_eq(against(55517, off, [auth(0, nothing()) + full]), "postgres: sorry, too many clients already [53300]")
+  assert_eq(against(55518, off, [postgres.message(69, postgres.zero())]), "postgres: error [?????]")
+}
+
+# A pretend server that knows SCRAM but not the password: it can't prove
+# it does, so the client refuses it.
+fn impostor(l: net.Listener) {
+  match l.accept() {
+    none -> {}
+    some(c) -> {
+      c.read_bytes()
+      c.write_bytes(auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()))
+      let first = c.read_bytes() ?? nothing()
+      # The client's nonce: the last 24 characters of "n,,n=,r=<nonce>".
+      let nonce = first.slice(first.len() - 24, first.len()).to_string() ?? ""
+      c.write_bytes(auth(11, "r={nonce}server,s=c2FsdA==,i=1".to_bytes()))
+      c.read_bytes()
+      c.write_bytes(auth(12, "v=bm90IGEgcHJvb2Y=".to_bytes()))
+      c.read_bytes()
+      c.close()
+    }
+  }
+}
+
+fn test_a_server_that_doesnt_know_the_password() {
+  match net.listen(55521) {
+    none -> panic("port 55521 is taken")
+    some(l) -> {
+      spawn impostor(l)
+      match postgres.connect("postgres://ana:secret@127.0.0.1:55521/shop?sslmode=disable") {
+        ok(_) -> panic("connected to an impostor")
+        err(e) -> assert_eq(e.message, "postgres: the server couldn't prove it knows the password: it may not be the real server")
+      }
+    }
+  }
+}

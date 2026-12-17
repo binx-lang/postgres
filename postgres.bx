@@ -1,0 +1,695 @@
+# postgres: a PostgreSQL client, written in BinX.
+#
+#   import postgres
+#
+#   fn main() {
+#     match postgres.connect("postgres://binx:secret@localhost:5432/shop") {
+#       err(e) -> print(e.message)
+#       ok(db) -> {
+#         match db.query("select id, name from users where city = $1", ["Montreal"]) {
+#           err(e) -> print(e.message)
+#           ok(rows) -> {
+#             for row in rows {
+#               print("{row.int("id") ?? 0}: {row.string("name") ?? "?"}")
+#             }
+#           }
+#         }
+#         db.close()
+#       }
+#     }
+#   }
+#
+# Values always travel separately from the SQL ($1, $2, ...), so they can
+# never change what a query does: no SQL injection. TLS certificates are
+# always checked. One connection serves one process at a time: give each
+# process its own (pools come later).
+
+import base64
+import crypto
+import net
+import tls
+
+# Message types are their ASCII letters: R (82) authentication, E (69) an
+# error, Z (90) ready for the next query, T (84) the columns, D (68) a row,
+# C (67) a statement's result.
+
+# A connection: plain TCP, or TLS.
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+}
+
+# An open connection to a database.
+type Conn {
+  link: Link
+}
+
+# One row of a result. Read its columns by name: `row.string("name")`.
+type Row {
+  names: List[String]
+  index: Map[String, Int]
+  values: List[String?]
+}
+
+# What `connect` understood from the address.
+type Config {
+  host: String
+  port: Int
+  user: String
+  password: String
+  database: String
+  ssl: String
+  ca: String
+}
+
+# One message from the server.
+type Msg {
+  kind: Int
+  body: Bytes
+}
+
+# Messages received, and the bytes that came after them.
+type Batch {
+  msgs: List[Msg]
+  rest: Bytes
+}
+
+# What a statement gave back.
+type Outcome {
+  rows: List[Row]
+  affected: Int
+}
+
+# ------------------------------------------------------------ connecting
+
+# Connects to the database at `url`:
+#   postgres://user:password@host:port/database?sslmode=require
+# sslmode is `prefer` (the default: TLS when the server offers it),
+# `require` (TLS or nothing) or `disable`. `sslrootcert=path` trusts the
+# certificate authorities in that PEM file instead of the system's.
+fn connect(url: String) -> Conn! {
+  open(parse_url(url)?)
+}
+
+fn open(cfg: Config) -> Conn! {
+  match net.connect(cfg.host, cfg.port) {
+    err(e) -> error("postgres: {e.message}")
+    ok(tcp) -> {
+      if cfg.ssl == "disable" {
+        return startup(Plain(tcp), cfg)
+      }
+      # Ask for TLS (SSLRequest).
+      let answer = if tcp.write_bytes(int32(8) + int32(80877103)) { tcp.read_bytes() ?? empty() } else { empty() }
+      # Exactly one byte: anything sent with it would come from before the
+      # encryption, so it's refused (as libpq does since CVE-2021-23222).
+      if answer.len() != 1 {
+        tcp.close()
+        return error("postgres: the server at {cfg.host}:{cfg.port} didn't answer the TLS request as PostgreSQL does")
+      }
+      if answer.byte(0) == 83 {
+        let secured = if cfg.ca == "" { tls.upgrade(tcp, cfg.host) } else { tls.upgrade_with(tcp, cfg.host, cfg.ca) }
+        return match secured {
+          err(e) -> error("postgres: {e.message}")
+          ok(c) -> startup(Secure(c), cfg)
+        }
+      }
+      if cfg.ssl == "require" {
+        tcp.close()
+        return error("postgres: the server at {cfg.host}:{cfg.port} doesn't accept TLS, and sslmode=require asks for it")
+      }
+      startup(Plain(tcp), cfg)
+    }
+  }
+}
+
+# The startup message, then the login, until the server is ready.
+fn startup(link: Link, cfg: Config) -> Conn! {
+  let params = cstr("user") + cstr(cfg.user) + cstr("database") + cstr(cfg.database) + cstr("client_encoding") + cstr("UTF8") + cstr("application_name") + cstr("binx") + zero()
+  let body = int32(196608) + params
+  # A failed send shows up as a closed connection when the answer is read.
+  send(link, int32(body.len() + 4) + body)
+  var rest = empty()
+  var first = ""
+  var auth = ""
+  var salted = empty()
+  while true {
+    let got = receive(link, rest, [82, 69])
+    match got {
+      err(e) -> return fail(link, e.message)
+      ok(batch) -> {
+        rest = batch.rest
+        let m = batch.msgs[batch.msgs.len() - 1]
+        if m.kind == 69 {
+          return fail(link, server_error(m.body))
+        }
+        let code = m.body.int32_be(0)
+        if code == 0 {
+          # Logged in: wait until the server is ready.
+          return match receive(link, rest, [90, 69]) {
+            err(e) -> fail(link, e.message)
+            ok(b) -> {
+              let last = b.msgs[b.msgs.len() - 1]
+              if last.kind == 69 { fail(link, server_error(last.body)) } else { Conn(link) }
+            }
+          }
+        }
+        var reply = empty()
+        if code == 3 or code == 5 or code == 10 {
+          if cfg.password == "" {
+            return fail(link, "postgres: the server asks {cfg.user}'s password, and the address has none (postgres://user:password@...)")
+          }
+        }
+        if code == 3 {
+          reply = cstr(cfg.password)
+        } else if code == 5 {
+          # MD5: an old method, kept for old servers.
+          let inner = crypto.md5((cfg.password + cfg.user).to_bytes()).hex()
+          reply = cstr("md5" + crypto.md5(inner.to_bytes() + m.body.slice(4, 8)).hex())
+        } else if code == 10 {
+          # SCRAM-SHA-256 (RFC 5802, 7677): the password never travels.
+          let offered = mechanisms(m.body)
+          if not has_text(offered, "SCRAM-SHA-256") {
+            return fail(link, "postgres: the server offers no login method BinX knows ({offered.join(", ")})")
+          }
+          first = "n=,r={base64.encode(crypto.random_bytes(18))}"
+          let msg = "n,,{first}"
+          reply = cstr("SCRAM-SHA-256") + int32(msg.len()) + msg.to_bytes()
+        } else if code == 11 {
+          let server_first = m.body.slice(4, m.body.len()).to_string() ?? ""
+          let nonce = attribute(server_first, "r")
+          let salt = base64.decode(attribute(server_first, "s"))
+          let rounds = attribute(server_first, "i").to_int() ?? 0
+          if not nonce.starts_with(attribute(first, "r")) or nonce.len() <= attribute(first, "r").len() or rounds < 1 {
+            return fail(link, "postgres: the server's SCRAM answer is not valid")
+          }
+          salted = crypto.pbkdf2_sha256(cfg.password.to_bytes(), salt ?? empty(), rounds, 32)
+          let client_key = crypto.hmac_sha256(salted, "Client Key".to_bytes())
+          let stored = crypto.sha256(client_key)
+          let without_proof = "c=biws,r={nonce}"
+          auth = "{first},{server_first},{without_proof}"
+          let signature = crypto.hmac_sha256(stored, auth.to_bytes())
+          reply = "{without_proof},p={base64.encode(xor(client_key, signature))}".to_bytes()
+        } else if code == 12 {
+          # The server proves it knows the password too.
+          let server_final = m.body.slice(4, m.body.len()).to_string() ?? ""
+          let server_key = crypto.hmac_sha256(salted, "Server Key".to_bytes())
+          let expected = crypto.hmac_sha256(server_key, auth.to_bytes())
+          if not crypto.equal(base64.decode(attribute(server_final, "v")) ?? empty(), expected) {
+            return fail(link, "postgres: the server couldn't prove it knows the password: it may not be the real server")
+          }
+          continue
+        } else {
+          return fail(link, "postgres: the server asks for a login method BinX doesn't support (code {code}): use scram-sha-256, md5 or password in pg_hba.conf")
+        }
+        send(link, message(112, reply))
+      }
+    }
+  }
+}
+
+# The SASL mechanisms the server offers.
+fn mechanisms(body: Bytes) -> List[String] {
+  var names: List[String] = []
+  var at = 4
+  while at < body.len() and body.byte(at) != 0 {
+    let name = cstring(body, at)
+    names.push(name)
+    at += name.len() + 1
+  }
+  names
+}
+
+fn has_text(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+# The value of `key` in a SCRAM message: "r=abc,s=xyz,i=4096".
+fn attribute(text: String, key: String) -> String {
+  for part in text.split(",") {
+    if part.starts_with("{key}=") {
+      return part.slice(key.len() + 1, part.len())
+    }
+  }
+  ""
+}
+
+fn xor(a: Bytes, b: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..a.len() {
+    out.push(a.byte(i) ^ b.byte(i))
+  }
+  bytes(out)
+}
+
+# ------------------------------------------------------------ queries
+
+# Runs one statement with its values ($1, $2, ...; none is NULL) and gives
+# its rows.
+fn query(db: Conn, sql: String, params: List[String?]) -> List[Row]! {
+  execute(db, sql, params)?.rows
+}
+
+# Runs one statement with its values and gives how many rows it changed
+# (inserted, updated or deleted).
+fn exec(db: Conn, sql: String, params: List[String?]) -> Int! {
+  execute(db, sql, params)?.affected
+}
+
+# Runs SQL without values: one statement or several, separated by `;`
+# (migrations, `begin`, `commit`). Gives how many rows the last one changed.
+fn run(db: Conn, sql: String) -> Int! {
+  if not send(db.link, message(81, cstr(sql))) {
+    return error("postgres: the connection is closed")
+  }
+  outcome(db)?.affected
+}
+
+fn execute(db: Conn, sql: String, params: List[String?]) -> Outcome! {
+  if params.len() > 65535 {
+    return error("postgres: at most 65535 values in one statement, got {params.len()}")
+  }
+  var values = int16(0) + int16(params.len())
+  for p in params {
+    match p {
+      none -> values = values + int32(-1)
+      some(v) -> values = values + int32(v.len()) + v.to_bytes()
+    }
+  }
+  let parse = message(80, cstr("") + cstr(sql) + int16(0))
+  let bind = message(66, cstr("") + cstr("") + values + int16(0))
+  let describe = message(68, bytes([80]) + cstr(""))
+  let run = message(69, cstr("") + int32(0))
+  let sync = message(83, empty())
+  if not send(db.link, parse + bind + describe + run + sync) {
+    return error("postgres: the connection is closed")
+  }
+  outcome(db)
+}
+
+# Reads the server's answer up to "ready for the next query".
+fn outcome(db: Conn) -> Outcome! {
+  let batch = receive(db.link, empty(), [90])?
+  var names: List[String] = []
+  var index: Map[String, Int] = {}
+  var rows: List[Row] = []
+  var affected = 0
+  var problem = ""
+  for m in batch.msgs {
+    if m.kind == 69 and problem == "" {
+      problem = server_error(m.body)
+    } else if m.kind == 84 {
+      names = columns(m.body)
+      index = {}
+      for i in 0..names.len() {
+        index[names[i]] = i
+      }
+    } else if m.kind == 68 {
+      rows.push(Row(names, index, fields(m.body)))
+    } else if m.kind == 67 {
+      let words = cstring(m.body, 0).split(" ")
+      affected = words[words.len() - 1].to_int() ?? 0
+    }
+  }
+  if problem != "" {
+    return error(problem)
+  }
+  Outcome(rows, affected)
+}
+
+# The column names in a RowDescription.
+fn columns(body: Bytes) -> List[String] {
+  var names: List[String] = []
+  var at = 2
+  for _ in 0..body.int16_be(0) {
+    let name = cstring(body, at)
+    names.push(name)
+    at += name.len() + 1 + 18
+  }
+  names
+}
+
+# The values in a DataRow (as text; none for NULL).
+fn fields(body: Bytes) -> List[String?] {
+  var values: List[String?] = []
+  var at = 2
+  for _ in 0..body.int16_be(0) {
+    let len = body.int32_be(at)
+    at += 4
+    if len < 0 {
+      values.push(none)
+    } else {
+      values.push(body.slice(at, at + len).to_string() ?? "")
+      at += len
+    }
+  }
+  values
+}
+
+# An ErrorResponse as one line: the message, its detail and hint, and the
+# SQLSTATE code in brackets ([23505] is a unique violation).
+fn server_error(body: Bytes) -> String {
+  var fields: Map[String, String] = {}
+  var at = 0
+  while at < body.len() and body.byte(at) != 0 {
+    let key = body.slice(at, at + 1).to_string() ?? "?"
+    let value = cstring(body, at + 1)
+    fields[key] = value
+    at += value.len() + 2
+  }
+  var text = "postgres: {fields["M"] ?? "error"}"
+  match fields["P"] {
+    some(p) -> text = "{text} (at character {p} of the SQL)"
+    none -> {}
+  }
+  match fields["D"] {
+    some(d) -> text = "{text}. {d}"
+    none -> {}
+  }
+  match fields["H"] {
+    some(h) -> text = "{text}. Hint: {h}"
+    none -> {}
+  }
+  "{text} [{fields["C"] ?? "?????"}]"
+}
+
+# Closes the connection, telling the server.
+fn close(db: Conn) {
+  send(db.link, message(88, empty()))
+  shut(db.link)
+}
+
+# ------------------------------------------------------------ rows
+
+# The column `name` as text; none if it is NULL.
+fn string(r: Row, name: String) -> String? {
+  r.values[position(r, name)]
+}
+
+# The column `name` as an Int; none if it is NULL.
+fn int(r: Row, name: String) -> Int? {
+  match r.values[position(r, name)] {
+    none -> none
+    some(v) -> v.to_int() ?? wrong(name, v, "Int")
+  }
+}
+
+# The column `name` as a Float; none if it is NULL.
+fn float(r: Row, name: String) -> Float? {
+  match r.values[position(r, name)] {
+    none -> none
+    some(v) -> v.to_float() ?? wrong_float(name, v)
+  }
+}
+
+# The column `name` as a Decimal (exact: for money and `numeric`); none if
+# it is NULL.
+fn decimal(r: Row, name: String) -> Decimal? {
+  match r.values[position(r, name)] {
+    none -> none
+    some(v) -> v.to_decimal() ?? wrong_decimal(name, v)
+  }
+}
+
+# The column `name` as a Bool; none if it is NULL.
+fn bool(r: Row, name: String) -> Bool? {
+  match r.values[position(r, name)] {
+    none -> none
+    some(v) -> {
+      if v != "t" and v != "f" {
+        panic("postgres: column \"{name}\" holds \"{v}\", not a Bool")
+      }
+      v == "t"
+    }
+  }
+}
+
+# The names of the row's columns, in order.
+fn columns_of(r: Row) -> List[String] {
+  r.names
+}
+
+fn position(r: Row, name: String) -> Int {
+  match r.index[name] {
+    some(i) -> i
+    none -> panic("postgres: no column \"{name}\" in this row (its columns: {r.names.join(", ")})")
+  }
+}
+
+fn wrong(name: String, v: String, kind: String) -> Int {
+  panic("postgres: column \"{name}\" holds \"{v}\", not an {kind}")
+}
+
+fn wrong_float(name: String, v: String) -> Float {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a Float")
+}
+
+fn wrong_decimal(name: String, v: String) -> Decimal {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a Decimal")
+}
+
+# ------------------------------------------------------------ the wire
+
+fn send(link: Link, data: Bytes) -> Bool {
+  match link {
+    Plain(c) -> c.write_bytes(data)
+    Secure(c) -> c.write_bytes(data)
+  }
+}
+
+fn recv(link: Link) -> Bytes? {
+  match link {
+    Plain(c) -> c.read_bytes()
+    Secure(c) -> c.read_bytes()
+  }
+}
+
+fn shut(link: Link) {
+  match link {
+    Plain(c) -> c.close()
+    Secure(c) -> c.close()
+  }
+}
+
+# Closes the connection and gives `why` as the error.
+fn fail(link: Link, why: String) -> Conn! {
+  shut(link)
+  error(why)
+}
+
+# Messages, until one of the kinds in `stop` (and it). `rest` is what was
+# read past the previous batch.
+fn receive(link: Link, rest: Bytes, stop: List[Int]) -> Batch! {
+  var msgs: List[Msg] = []
+  var buf = rest
+  var at = 0
+  while true {
+    while buf.len() - at >= 5 and buf.len() - at >= 1 + buf.int32_be(at + 1) {
+      let kind = buf.byte(at)
+      let len = buf.int32_be(at + 1)
+      if len < 4 {
+        return error("postgres: the server sent a malformed message")
+      }
+      msgs.push(Msg(kind, buf.slice(at + 5, at + 1 + len)))
+      at += 1 + len
+      if has(stop, kind) {
+        return Batch(msgs, buf.slice(at, buf.len()))
+      }
+    }
+    match recv(link) {
+      none -> return error("postgres: the server closed the connection")
+      some(chunk) -> {
+        buf = buf.slice(at, buf.len()) + chunk
+        at = 0
+      }
+    }
+  }
+}
+
+fn has(xs: List[Int], x: Int) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+fn message(kind: Int, body: Bytes) -> Bytes {
+  bytes([kind]) + int32(body.len() + 4) + body
+}
+
+fn int32(n: Int) -> Bytes {
+  bytes([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+fn int16(n: Int) -> Bytes {
+  bytes([(n >> 8) & 255, n & 255])
+}
+
+# `s` and the zero byte that ends strings in the protocol.
+fn cstr(s: String) -> Bytes {
+  s.to_bytes() + zero()
+}
+
+# The zero-terminated string at `at`.
+fn cstring(b: Bytes, at: Int) -> String {
+  var end = at
+  while end < b.len() and b.byte(end) != 0 {
+    end += 1
+  }
+  b.slice(at, end).to_string() ?? ""
+}
+
+fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? empty()
+}
+
+fn zero() -> Bytes {
+  bytes([0])
+}
+
+fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+# ------------------------------------------------------------ addresses
+
+# postgres://user:password@host:port/database?sslmode=...&sslrootcert=...
+fn parse_url(url: String) -> Config! {
+  var rest = ""
+  if url.starts_with("postgres://") {
+    rest = url.slice(11, url.len())
+  } else if url.starts_with("postgresql://") {
+    rest = url.slice(13, url.len())
+  } else {
+    return error("postgres: the address must start with postgres://, like postgres://user:password@localhost:5432/shop")
+  }
+  var ssl = "prefer"
+  var ca = ""
+  match rest.find("?") {
+    none -> {}
+    some(q) -> {
+      for pair in rest.slice(q + 1, rest.len()).split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        let key = pair.slice(0, eq)
+        let value = decode(pair.slice(if eq < pair.len() { eq + 1 } else { eq }, pair.len()))
+        if key == "sslmode" {
+          if value == "disable" or value == "prefer" or value == "require" {
+            ssl = value
+          } else if value == "verify-ca" or value == "verify-full" {
+            ssl = "require"   # BinX always checks the certificate fully
+          } else {
+            return error("postgres: sslmode must be disable, prefer or require, not \"{value}\"")
+          }
+        } else if key == "sslrootcert" {
+          ca = value
+        } else {
+          return error("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert)")
+        }
+      }
+      rest = rest.slice(0, q)
+    }
+  }
+  var database = ""
+  match rest.find("/") {
+    none -> {}
+    some(slash) -> {
+      database = decode(rest.slice(slash + 1, rest.len()))
+      rest = rest.slice(0, slash)
+    }
+  }
+  var user = ""
+  var password = ""
+  let at = last(rest, 64)
+  if at >= 0 {
+    let info = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+    match info.find(":") {
+      none -> user = decode(info)
+      some(colon) -> {
+        user = decode(info.slice(0, colon))
+        password = decode(info.slice(colon + 1, info.len()))
+      }
+    }
+  }
+  if user == "" {
+    return error("postgres: the address needs a user: postgres://user:password@host/database")
+  }
+  var host = rest
+  var port = 5432
+  if rest.starts_with("[") {
+    # An IPv6 address: [::1]:5432
+    let close = rest.find("]") ?? rest.len()
+    host = rest.slice(1, close)
+    rest = rest.slice(if close < rest.len() { close + 1 } else { close }, rest.len())
+    if rest.starts_with(":") {
+      port = rest.slice(1, rest.len()).to_int() ?? -1
+    }
+  } else {
+    let colon = last(rest, 58)
+    if colon >= 0 {
+      host = rest.slice(0, colon)
+      port = rest.slice(colon + 1, rest.len()).to_int() ?? -1
+    }
+  }
+  if host == "" {
+    host = "localhost"
+  }
+  if port < 1 or port > 65535 {
+    return error("postgres: the port in the address must be a number from 1 to 65535")
+  }
+  if database == "" {
+    database = user
+  }
+  Config(host, port, user, password, database, ssl, ca)
+}
+
+# The last position of byte `b` in `s`, or -1.
+fn last(s: String, b: Int) -> Int {
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == b {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+# Undoes %XX escapes (a password with an @ is written %40).
+fn decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+  var out: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let c = s.byte(i)
+    if c == 37 and i + 2 < s.len() and hex(s.byte(i + 1)) >= 0 and hex(s.byte(i + 2)) >= 0 {
+      out.push(hex(s.byte(i + 1)) * 16 + hex(s.byte(i + 2)))
+      i += 3
+    } else {
+      out.push(c)
+      i += 1
+    }
+  }
+  String.from_bytes(out) ?? s
+}
+
+fn hex(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}

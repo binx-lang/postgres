@@ -1,0 +1,6 @@
+{
+  "name": "postgres_examples",
+  "dependencies": {
+    "postgres": ".."
+  }
+}
