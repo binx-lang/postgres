@@ -107,11 +107,12 @@ fn open(cfg: Config) -> Conn! {
         return error("postgres: the server at {cfg.host}:{cfg.port} didn't answer the TLS request as PostgreSQL does")
       }
       if answer.byte(0) == 83 {
-        let secured = if cfg.ca == "" { tls.upgrade(tcp, cfg.host) } else { tls.upgrade_with(tcp, cfg.host, cfg.ca) }
-        return match secured {
-          err(e) -> error("postgres: {e.message}")
-          ok(c) -> startup(Secure(c), cfg)
+        let secured = if cfg.ca == "" {
+          tls.upgrade(tcp, cfg.host) catch e { return error("postgres: {e.message}") }
+        } else {
+          tls.upgrade_with(tcp, cfg.host, cfg.ca) catch e { return error("postgres: {e.message}") }
         }
+        return startup(Secure(secured), cfg)
       }
       if cfg.ssl == "require" {
         tcp.close()
@@ -133,8 +134,7 @@ fn startup(link: Link, cfg: Config) -> Conn! {
   var auth = ""
   var salted = empty()
   while true {
-    let got = receive(link, rest, [82, 69])
-    match got {
+    match receive(link, rest, [82, 69]) {
       err(e) -> return fail(link, e.message)
       ok(batch) -> {
         rest = batch.rest
