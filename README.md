@@ -107,3 +107,7 @@ starts PostgreSQL 17 in Docker with TLS (the compiler's test certificates in `te
 ## Not yet
 
 Connection pools, `LISTEN`/`NOTIFY`, `COPY`, binary results, prepared statements kept between calls, and typed rows checked by the compiler (`db.query[User](...)`, on the [roadmap](https://github.com/binx-lang/compiler/blob/master/docs/roadmap.md)).
+
+## License
+
+Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).
