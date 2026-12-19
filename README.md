@@ -3,7 +3,7 @@
 A PostgreSQL client for [BinX](https://github.com/binx-lang/compiler), written in BinX.
 
 ```sh
-binx add github.com/binx-lang/postgres
+binx add github.com/binx-packages/postgres
 ```
 
 ```
