@@ -1,0 +1,276 @@
+// Tracing: every statement reported to the two functions of `traced`, as
+// observe.db_start and observe.db_end receive them. Run with ./test.sh (a
+// real PostgreSQL in Docker).
+
+import postgres
+import process
+
+fn url() -> String {
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+}
+
+// ------------------------------------------------------------ a tracer that writes down
+
+// The tracer runs in the process that runs the statement: what it hears
+// is kept in that process's values.
+fn heard_start(attrs: List[String]) -> String {
+  let n = (process.get("heard.n") ?? "0").to_int() ?? 0
+  process.put("heard.n", "{n + 1}")
+  process.put("heard", (process.get("heard") ?? "") + "start t{n} " + attrs.join("|") + "\n")
+  "t{n}"
+}
+
+fn heard_end(token: String, attrs: List[String]) {
+  process.put("heard", (process.get("heard") ?? "") + "end {token} " + attrs.join("|") + "\n")
+}
+
+// What was heard since the last call, line by line.
+fn heard() -> List[String] {
+  let all = process.get("heard") ?? ""
+  process.put("heard", "")
+  if all == "" { [] } else { all.slice(0, all.len() - 1).split("\n") }
+}
+
+fn starts(lines: List[String]) -> List[String] {
+  var out: List[String] = []
+  for l in lines {
+    if l.starts_with("start ") {
+      out.push(l)
+    }
+  }
+  out
+}
+
+fn failed_as(r: Int!, kind: String) -> Bool {
+  match r {
+    ok(_) -> false
+    err(e) -> postgres.kind_text(e.kind) == kind
+  }
+}
+
+fn rows_failed_as(r: List[postgres.Row]!, kind: String) -> Bool {
+  match r {
+    ok(_) -> false
+    err(e) -> postgres.kind_text(e.kind) == kind
+  }
+}
+
+fn connect() -> postgres.Conn {
+  let db = postgres.connect(url()) catch e { panic(e.message) }
+  db.traced(heard_start, heard_end)
+}
+
+fn attrs(op: String, sql: String) -> String {
+  "db.system.name|postgresql|db.namespace|shop|db.operation.name|{op}|db.query.text|{sql}|server.address|127.0.0.1|server.port|55432"
+}
+
+// ------------------------------------------------------------ statements
+
+fn test_a_query_is_reported_before_and_after() {
+  let db = connect()
+  let _ = heard()
+  let rows = db.query("select $1::int + 1 as n", ["41"]) catch e { panic(e.message) }
+  assert_eq(rows[0].int("n") ?? 0, 42)
+
+  let h = heard()
+  assert_eq(h.len(), 2)
+  assert_eq(h[0], "start t0 " + attrs("SELECT", "select $1::int + 1 as n"))
+  // The values ($1) are never sent: only the SQL.
+  assert(not h[0].contains("41"))
+  assert_eq(h[1], "end t0 db.response.returned_rows|1")
+  db.close()
+}
+
+fn test_one_exec_and_execute_are_reported() {
+  let db = connect()
+  let _ = db.run("create temp table cities (name text primary key, population int)")
+  let _ = heard()
+
+  let n = db.exec("insert into cities values ($1, $2), ($3, $4)", ["Montreal", "1762949", "Laval", "438366"]) catch e { panic(e.message) }
+  assert_eq(n, 2)
+  let row = db.one("select population from cities where name = $1", ["Laval"]) catch e { panic(e.message) }
+  assert_eq(row.int("population") ?? 0, 438366)
+
+  let h = heard()
+  assert_eq(h.len(), 4)
+  assert(h[0].contains("|db.operation.name|INSERT|"))
+  assert_eq(h[1], "end t1 db.response.returned_rows|0")
+  assert(h[2].contains("|db.operation.name|SELECT|"))
+  assert_eq(h[3], "end t2 db.response.returned_rows|1")
+  db.close()
+}
+
+fn test_run_reports_without_rows() {
+  let db = connect()
+  let _ = heard()
+  let _ = db.run("create temp table a (x int); insert into a values (1)") catch e { panic(e.message) }
+  let h = heard()
+  assert_eq(h[0], "start t0 " + attrs("CREATE", "create temp table a (x int); insert into a values (1)"))
+  // run gives no rows: none is said.
+  assert_eq(h[1], "end t0 ")
+  db.close()
+}
+
+fn test_a_server_error_gives_its_sqlstate() {
+  let db = connect()
+  let _ = db.run("create temp table ids (id int primary key); insert into ids values (1)")
+  let _ = heard()
+  let r = db.exec("insert into ids values ($1)", ["1"])
+  assert(failed_as(r, "Conflict"))
+
+  let h = heard()
+  assert_eq(h.len(), 2)
+  assert(h[1].starts_with("end t1 error.type|23505|db.response.status_code|23505|error.message|postgres: duplicate key value"))
+  db.close()
+}
+
+fn test_a_failure_without_a_server_code_gives_its_kind() {
+  let db = connect()
+  let _ = heard()
+  var many: List[String?] = []
+  var i = 0
+  while i < 65536 {
+    many.push(none)
+    i += 1
+  }
+  let r = db.query("select 1", many)
+  assert(rows_failed_as(r, "Invalid"))
+  let h = heard()
+  assert_eq(h[1], "end t0 error.type|Invalid|error.message|postgres: at most 65535 values in one statement, got 65536")
+  db.close()
+}
+
+// ------------------------------------------------------------ prepared statements and copy
+
+fn test_prepared_statements_are_reported_with_their_sql() {
+  let db = connect()
+  let s = db.prepare("select $1::int * 2 as n") catch e { panic(e.message) }
+  let _ = heard()
+
+  let rows = s.fetch(["21"]) catch e { panic(e.message) }
+  assert_eq(rows[0].int("n") ?? 0, 42)
+  let wrong = s.fetch([])
+
+  let h = heard()
+  assert_eq(h[0], "start t0 " + attrs("SELECT", "select $1::int * 2 as n"))
+  assert_eq(h[1], "end t0 db.response.returned_rows|1")
+  assert_eq(h[3], "end t1 error.type|Invalid|error.message|postgres: this statement takes 1 values, got 0")
+  assert(rows_failed_as(wrong, "Invalid"))
+  db.close()
+}
+
+fn test_copy_is_reported() {
+  let db = connect()
+  let _ = db.run("create temp table towns (name text)")
+  let _ = heard()
+
+  let n = db.copy_in("copy towns from stdin", ["Gatineau\n", "Sherbrooke\n"]) catch e { panic(e.message) }
+  assert_eq(n, 2)
+  let out = db.copy_out("copy towns to stdout") catch e { panic(e.message) }
+  assert_eq(out, "Gatineau\nSherbrooke\n")
+  let bad = db.copy_in("select 1", [])
+
+  let h = heard()
+  assert(h[0].contains("|db.operation.name|COPY|db.query.text|copy towns from stdin|"))
+  assert_eq(h[1], "end t1 ")
+  assert(h[2].contains("|db.query.text|copy towns to stdout|"))
+  assert_eq(h[3], "end t2 db.response.returned_rows|2")
+  assert_eq(h[5], "end t3 error.type|Invalid|error.message|postgres: copy_in needs a COPY ... FROM STDIN statement")
+  assert(failed_as(bad, "Invalid"))
+  db.close()
+}
+
+// ------------------------------------------------------------ pools and transactions
+
+fn test_a_traced_pool_reports_each_statement_once() {
+  let pool = postgres.pool(url(), 2) catch e { panic(e.message) }
+  let db = pool.traced(heard_start, heard_end)
+  let _ = heard()
+
+  let _ = db.query("select 1", []) catch e { panic(e.message) }
+  let h = heard()
+  // Once: the pool lends a connection that reports, and nothing else does
+  // (its health check and rollback aren't yours).
+  assert_eq(h.len(), 2)
+  assert(h[0].contains("|db.query.text|select 1|"))
+
+  // A connection taken for yourself reports too.
+  let mine = db.acquire() catch e { panic(e.message) }
+  let _ = mine.exec("select 2", []) catch e { panic(e.message) }
+  assert_eq(starts(heard()).len(), 1)
+  mine.close()
+
+  // The pool untraced: nothing is heard.
+  let _ = pool.query("select 3", []) catch e { panic(e.message) }
+  assert_eq(heard().len(), 0)
+  pool.close()
+}
+
+fn test_a_transaction_reports_begin_its_statements_and_commit() {
+  let db = connect()
+  let _ = db.run("create temp table seats (n int)")
+  let _ = heard()
+
+  db.transaction(fn(tx: postgres.Conn) -> ! {
+    tx.exec("insert into seats values ($1)", ["7"])?
+  }) catch e { panic(e.message) }
+
+  var ops: List[String] = []
+  for l in starts(heard()) {
+    ops.push(l.split("|db.operation.name|")[1].split("|")[0])
+  }
+  assert_eq(ops.join(" "), "BEGIN INSERT COMMIT")
+  db.close()
+}
+
+fn test_an_untraced_connection_reports_nothing() {
+  let db = postgres.connect(url()) catch e { panic(e.message) }
+  let _ = heard()
+  let _ = db.query("select 1", []) catch e { panic(e.message) }
+  assert_eq(heard().len(), 0)
+  db.close()
+}
+
+// ------------------------------------------------------------ the operation
+
+fn test_the_operation_is_the_sql_s_first_word() {
+  assert_eq(postgres.operation_of("select 1"), "SELECT")
+  assert_eq(postgres.operation_of("  \n\twith t as (select 1) select * from t"), "WITH")
+  assert_eq(postgres.operation_of("(select 1) union (select 2)"), "SELECT")
+  assert_eq(postgres.operation_of("-- the orders\ninsert into orders values (1)"), "INSERT")
+  assert_eq(postgres.operation_of("/* hint */ update orders set x = 1"), "UPDATE")
+  assert_eq(postgres.operation_of("/* never closed"), "")
+  assert_eq(postgres.operation_of("-- only a comment"), "")
+  assert_eq(postgres.operation_of(""), "")
+  assert_eq(postgres.operation_of("my_proc_2()"), "MY_PROC_2")
+}
+
+// A failure of each kind, by number.
+fn failing(n: Int) -> Int! {
+  if n == 0 {
+    return NotFound("x")
+  }
+  if n == 1 {
+    return Invalid("x")
+  }
+  if n == 2 {
+    return Unauthorized("x")
+  }
+  if n == 3 {
+    return Forbidden("x")
+  }
+  if n == 4 {
+    return Conflict("x")
+  }
+  if n == 5 {
+    return Unavailable("x")
+  }
+  error("x")
+}
+
+fn test_failure_kinds_are_named() {
+  let names = ["NotFound", "Invalid", "Unauthorized", "Forbidden", "Conflict", "Unavailable", "Failed"]
+  for n in 0..7 {
+    assert(failed_as(failing(n), names[n]))
+  }
+}

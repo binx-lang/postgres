@@ -43,6 +43,7 @@ An example that uses most of it: [examples/cities.bx](examples/cities.bx).
 - [LISTEN and NOTIFY](#listen-and-notify)
 - [Time limits and cancelling](#time-limits-and-cancelling)
 - [Failures](#failures)
+- [Tracing](#tracing)
 - [SQL injection](#sql-injection)
 - [PostgreSQL versions](#postgresql-versions)
 - [Tests](#tests)
@@ -257,6 +258,23 @@ fn sign_up(db: postgres.Conn, email: String, name: String) -> ! {
 ```
 
 After a failed statement, the connection stays usable.
+
+## Tracing
+
+Every statement can be reported to a tracer: two functions, one called before it and one after, as Go's pgx calls a `Tracer`. The [observe](https://github.com/binx-packages/observe) package has such a pair, which turns each statement into an OpenTelemetry client span (in the request's trace) and a value of Prometheus's `db_client_operation_duration_seconds`:
+
+```
+import observe
+import postgres
+
+let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+```
+
+- **What's traced:** `query`, `one`, `exec`, `execute`, `run`, prepared statements (`fetch`, `apply`) and `copy_in`, `copy_out`; on a connection, on a pool (a connection it lends keeps the tracer, and so does `acquire`), and in a transaction, where `BEGIN` and `COMMIT` are statements too. The pool's own checks and rollbacks aren't reported: they aren't yours.
+- **What the tracer hears,** named as OpenTelemetry's database conventions name it: `db.system.name` (postgresql), `db.namespace` (the database), `db.operation.name` (the SQL's first word: SELECT, INSERT, COPY), `db.query.text`, `server.address` and `server.port`; then `db.response.returned_rows`, or for a failure `error.type` and `db.response.status_code` (the SQLSTATE, like `23505`) and the message.
+- **Values are never sent:** `db.query.text` is the SQL with `$1`, `$2`. A value given as a parameter stays out of every trace, which is one more reason to [always use parameters](#sql-injection). `run` takes no parameters, so its SQL is sent as written: keep secrets out of SQL passed to `run`.
+- **Your own tracer:** any two functions with these types work, `fn(List[String]) -> String` and `fn(String, List[String])`: the attributes come in pairs, and what the first gives back (a token) is handed to the second.
+- **Without a tracer,** a statement only checks that its connection has none.
 
 ## SQL injection
 

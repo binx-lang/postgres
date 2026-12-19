@@ -69,6 +69,9 @@ type Conn {
   // back to. -1 and none for a connection of its own.
   lent: Int
   home: Channel[Ask]?
+
+  // Who hears about each statement (see `traced`): none for nobody.
+  tracer: Tracer?
 }
 
 // One row of a result. Read its columns by name: `row.string("name")`.
@@ -89,6 +92,7 @@ type Row {
 type Statement {
   db: Conn
   name: String
+  sql: String
 
   // How many values it takes ($1, $2, ...), and the columns it gives.
   params: Int
@@ -308,7 +312,7 @@ fn startup(link: Link, cfg: Config) -> Conn! {
         }
       }
 
-      return Conn(link, cfg, pid, key, version, -1, none)
+      return Conn(link, cfg, pid, key, version, -1, none, none)
     }
 
     // Every other code asks for the password, in one form or another.
@@ -498,7 +502,7 @@ fn exec(db: Conn, sql: String, params: List[String?]) -> Int! {
 fn run(db: Conn, sql: String) -> Int! {
   match db.link {
     Pooled(box) -> {
-      let c = borrow(box)
+      let c = borrow_for(db, box)
       let n = run(c, sql) catch e {
         give_back_after(c, box, e)
         return e
@@ -509,6 +513,16 @@ fn run(db: Conn, sql: String) -> Int! {
     _ -> {}
   }
 
+  let t = trace_start(db, sql)
+  let n = run_now(db, sql) catch e {
+    trace_failed(db, t, e)
+    return e
+  }
+  trace_done(db, t, -1)
+  n
+}
+
+fn run_now(db: Conn, sql: String) -> Int! {
   // The simple query protocol ("Q"): the only one that takes several
   // statements at once.
   send(db.link, message(81, cstr(sql)))
@@ -519,7 +533,7 @@ fn run(db: Conn, sql: String) -> Int! {
 fn execute(db: Conn, sql: String, params: List[String?]) -> Outcome! {
   match db.link {
     Pooled(box) -> {
-      let c = borrow(box)
+      let c = borrow_for(db, box)
       let out = execute(c, sql, params) catch e {
         give_back_after(c, box, e)
         return e
@@ -530,6 +544,16 @@ fn execute(db: Conn, sql: String, params: List[String?]) -> Outcome! {
     _ -> {}
   }
 
+  let t = trace_start(db, sql)
+  let out = execute_now(db, sql, params) catch e {
+    trace_failed(db, t, e)
+    return e
+  }
+  trace_done(db, t, out.rows.len())
+  out
+}
+
+fn execute_now(db: Conn, sql: String, params: List[String?]) -> Outcome! {
   // The extended protocol, in one trip: Parse the SQL, Bind the values,
   // Describe the columns, Execute, then Sync to end it.
   let parse = message(80, cstr("") + cstr(sql) + int16(0))
@@ -713,7 +737,7 @@ fn transaction_with(db: Conn, isolation: String, work: fn(Conn) -> !) -> ! {
   // A transaction needs one connection from start to end.
   match db.link {
     Pooled(box) -> {
-      let c = borrow(box)
+      let c = borrow_for(db, box)
       transaction_with(c, isolation, work) catch e {
         give_back_after(c, box, e)
         return e
@@ -821,7 +845,7 @@ fn prepare(db: Conn, sql: String) -> Statement! {
     formats.push(if binary_type(t) { 1 } else { 0 })
   }
 
-  Statement(db, name, params, cols.names, cols.types, formats)
+  Statement(db, name, sql, params, cols.names, cols.types, formats)
 }
 
 // Runs the statement with these values, and gives its rows.
@@ -835,6 +859,16 @@ fn apply(s: Statement, params: List[String?]) -> Int! {
 }
 
 fn run_statement(s: Statement, params: List[String?]) -> Outcome! {
+  let t = trace_start(s.db, s.sql)
+  let out = run_statement_now(s, params) catch e {
+    trace_failed(s.db, t, e)
+    return e
+  }
+  trace_done(s.db, t, out.rows.len())
+  out
+}
+
+fn run_statement_now(s: Statement, params: List[String?]) -> Outcome! {
   if params.len() != s.params {
     return Invalid("postgres: this statement takes {s.params} values, got {params.len()}")
   }
@@ -907,7 +941,7 @@ fn copy_in(db: Conn, sql: String, data: List[String]) -> Int! {
 fn copy_in_from(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
   match db.link {
     Pooled(box) -> {
-      let c = borrow(box)
+      let c = borrow_for(db, box)
       let n = copy_in_from(c, sql, pieces) catch e {
         give_back_after(c, box, e)
         return e
@@ -918,6 +952,16 @@ fn copy_in_from(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
     _ -> {}
   }
 
+  let t = trace_start(db, sql)
+  let n = copy_in_now(db, sql, pieces) catch e {
+    trace_failed(db, t, e)
+    return e
+  }
+  trace_done(db, t, -1)
+  n
+}
+
+fn copy_in_now(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
   send(db.link, message(81, cstr(sql)))
 
   // The server answers CopyInResponse (G) when it's ready for the data, or
@@ -971,7 +1015,7 @@ fn copy_out(db: Conn, sql: String) -> String! {
 fn copy_out_to(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
   match db.link {
     Pooled(box) -> {
-      let c = borrow(box)
+      let c = borrow_for(db, box)
       let n = copy_out_to(c, sql, pieces) catch e {
         give_back_after(c, box, e)
         return e
@@ -982,6 +1026,16 @@ fn copy_out_to(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
     _ -> {}
   }
 
+  let t = trace_start(db, sql)
+  let n = copy_out_now(db, sql, pieces) catch e {
+    trace_failed(db, t, e)
+    return e
+  }
+  trace_done(db, t, n)
+  n
+}
+
+fn copy_out_now(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
   send(db.link, message(81, cstr(sql)))
 
   let deadline = after(db.cfg.timeout)
@@ -1158,6 +1212,152 @@ fn after(ms: Int) -> Int {
   if ms > 0 { time.now_ms() + ms } else { 0 }
 }
 
+// ================================================================ tracing
+
+/*
+  Who hears about each statement: two functions, one called before it and
+  one after, as Go's pgx calls a Tracer. observe.db_start and
+  observe.db_end are such a pair, and turn each statement into a client
+  span and a duration in Prometheus:
+
+    let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+
+  `start` gets the statement's attributes, named as OpenTelemetry's
+  database conventions name them, in pairs:
+
+    db.system.name      postgresql
+    db.namespace        the database
+    db.operation.name   the SQL's first word: SELECT, INSERT, COPY...
+    db.query.text       the SQL, with $1, $2: the values are never sent
+    server.address      the host
+    server.port         the port
+
+  and gives back a token, handed to `end` with what happened, in pairs:
+  `db.response.returned_rows` when the statement gave rows; and, when it
+  failed, `error.type` (the SQLSTATE code, or the failure's kind when the
+  server gave none), `db.response.status_code` (the SQLSTATE) and
+  `error.message`.
+
+  query, one, exec, execute, run, prepared statements and copy are traced,
+  on a connection, a pool (whose connections lent keep the tracer) or in a
+  transaction (BEGIN and COMMIT are statements too). The tracer runs in
+  the process that runs the statement, so a span joins that process's
+  trace.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+// A copy of the connection (or pool) whose statements are reported to
+// `start` and `end`.
+fn traced(db: Conn, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+  var c = db
+  c.tracer = Tracer(start, end)
+  c
+}
+
+// Tells the tracer a statement starts; gives its token ("" without one).
+fn trace_start(db: Conn, sql: String) -> String {
+  match db.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      start([
+        "db.system.name", "postgresql",
+        "db.namespace", db.cfg.database,
+        "db.operation.name", operation_of(sql),
+        "db.query.text", sql,
+        "server.address", db.cfg.host,
+        "server.port", "{db.cfg.port}",
+      ])
+    }
+  }
+}
+
+// The statement ended well: with `rows` rows, or -1 for a statement that
+// gives none.
+fn trace_done(db: Conn, token: String, rows: Int) {
+  match db.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      end(token, if rows >= 0 { ["db.response.returned_rows", "{rows}"] } else { [] })
+    }
+  }
+}
+
+fn trace_failed(db: Conn, token: String, e: Error) {
+  match db.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      match e.fields["code"] {
+        some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", e.message])
+        none -> end(token, ["error.type", kind_text(e.kind), "error.message", e.message])
+      }
+    }
+  }
+}
+
+// A failure's kind as text, for error.type.
+fn kind_text(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// The SQL's first word, in capitals: SELECT, INSERT, WITH, COPY. Comments
+// before it are skipped.
+fn operation_of(sql: String) -> String {
+  var at = 0
+  let n = sql.len()
+
+  while at < n {
+    let b = sql.byte(at)
+
+    if b == 32 or b == 9 or b == 10 or b == 13 or b == 40 {
+      at += 1
+    } else if b == 45 and at + 1 < n and sql.byte(at + 1) == 45 {
+      // -- a comment, to the end of the line
+      while at < n and sql.byte(at) != 10 {
+        at += 1
+      }
+    } else if b == 47 and at + 1 < n and sql.byte(at + 1) == 42 {
+      // /* a comment */
+      at += 2
+      while at + 1 < n and not (sql.byte(at) == 42 and sql.byte(at + 1) == 47) {
+        at += 1
+      }
+      at += 2
+    } else {
+      break
+    }
+  }
+
+  // A comment never closed ends the SQL.
+  if at > n {
+    at = n
+  }
+
+  var end = at
+  while end < n and is_word(sql.byte(end)) {
+    end += 1
+  }
+
+  sql.slice(at, end).upper()
+}
+
+fn is_word(b: Int) -> Bool {
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+}
+
 // ================================================================ the pool
 
 /*
@@ -1187,7 +1387,7 @@ fn pool(url: String, size: Int) -> Conn! {
   let box: Channel[Ask] = channel()
   spawn keep(box, cfg, size, first)
 
-  Conn(Pooled(box), cfg, 0, 0, first.version, -1, none)
+  Conn(Pooled(box), cfg, 0, 0, first.version, -1, none, none)
 }
 
 // Takes a connection of the pool for yourself: for a prepared statement, a
@@ -1195,7 +1395,7 @@ fn pool(url: String, size: Int) -> Conn! {
 // `close()`.
 fn acquire(db: Conn) -> Conn! {
   match db.link {
-    Pooled(box) -> borrow(box)
+    Pooled(box) -> borrow_for(db, box)
     _ -> Invalid("postgres: acquire takes a connection from a pool (postgres.pool)")
   }
 }
@@ -1375,10 +1575,18 @@ fn borrow(box: Channel[Ask]) -> Conn! {
   reply.receive() ?? Unavailable("postgres: the pool is closed")
 }
 
+// Borrows a connection for `db`'s work: it reports to `db`'s tracer.
+fn borrow_for(db: Conn, box: Channel[Ask]) -> Conn! {
+  var c = borrow(box)?
+  c.tracer = db.tracer
+  c
+}
+
 // Gives a borrowed connection back: idle again if it's healthy (after
 // rolling back a transaction left open), closed if it's broken.
 fn give_back(c: Conn, box: Channel[Ask]) {
-  let mine = Conn(c.link, c.cfg, c.pid, c.key, c.version, -1, none)
+  // Without its tracer: rolling back for the pool isn't your statement.
+  let mine = Conn(c.link, c.cfg, c.pid, c.key, c.version, -1, none, none)
 
   let state = status(mine) catch broken { "broken" }
   var healthy = state == "idle"
