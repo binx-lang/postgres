@@ -1,7 +1,7 @@
-# Quebec cities in PostgreSQL: a table, a transaction, a pool shared by
-# several processes, and a notification when the work is done.
-#
-#   cd examples && DATABASE_URL=postgres://user:password@localhost:5432/shop binx run cities.bx
+// Quebec cities in PostgreSQL: a table, a transaction, a pool shared by
+// several processes, and a notification when the work is done.
+//
+//   cd examples && DATABASE_URL=postgres://user:password@localhost:5432/shop binx run cities.bx
 
 import env
 import postgres
@@ -16,14 +16,14 @@ fn main() {
 }
 
 fn tour(url: String) -> ! {
-  # ------------------------------------------------ one connection
+  // ------------------------------------------------ one connection
 
   let db = postgres.connect(url)
   print("PostgreSQL {db.server_version()}")
 
   db.run("create table if not exists cities (name text primary key, population int, founded date)")
 
-  # All three rows go in, or none does.
+  // All three rows go in, or none does.
   db.transaction(fn(tx) -> ! {
     let rows = [["Montreal", "1762949", "1642-05-17"], ["Quebec", "549459", "1608-07-03"], ["Laval", "438366", "1965-08-06"]]
 
@@ -32,12 +32,12 @@ fn tour(url: String) -> ! {
     }
   })
 
-  # Values travel apart from the SQL: this name is only ever a name.
+  // Values travel apart from the SQL: this name is only ever a name.
   db.exec("delete from cities where name = $1", ["x'; drop table cities; --"])
 
-  # ------------------------------------------------ a pool
+  // ------------------------------------------------ a pool
 
-  # Ten processes share three connections; each call borrows one.
+  // Ten processes share three connections; each call borrows one.
   let pool = postgres.pool(url, 3)
   let done: Channel[String] = channel()
 
@@ -48,12 +48,12 @@ fn tour(url: String) -> ! {
     print(done.receive() ?? "?")
   }
 
-  # ------------------------------------------------ reading back
+  // ------------------------------------------------ reading back
 
   let biggest = db.one("select name, population, founded from cities order by population desc limit 1", [])
   print("biggest: {biggest.string("name") ?? "?"}, {biggest.int("population") ?? 0} people")
 
-  # Notifications reach every connection listening on the channel.
+  // Notifications reach every connection listening on the channel.
   db.notify("cities", "loaded")
 
   pool.close()

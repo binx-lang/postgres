@@ -1,5 +1,5 @@
-# Transactions, savepoints, and how server errors become failure kinds.
-# Run with ./test.sh (a real PostgreSQL in Docker).
+// Transactions, savepoints, and how server errors become failure kinds.
+// Run with ./test.sh (a real PostgreSQL in Docker).
 
 import env
 import postgres
@@ -16,7 +16,7 @@ fn count(c: postgres.Conn, table: String) -> Int! {
   c.one("select count(*) as n from {table}", []).int("n") ?? -1
 }
 
-# The kind of a failure, as a word.
+// The kind of a failure, as a word.
 fn kind(e: Error) -> String {
   match e.kind {
     NotFound -> "NotFound"
@@ -43,8 +43,7 @@ fn outcome(r: !) -> String {
   }
 }
 
-
-# ------------------------------------------------------------ by hand
+// ------------------------------------------------------------ by hand
 
 fn test_begin_commit_and_rollback() -> ! {
   let c = db()
@@ -62,7 +61,7 @@ fn test_begin_commit_and_rollback() -> ! {
   c.commit()
   assert_eq(count(c, "tx_a"), 1)
 
-  # A failed statement leaves the transaction failed: only rollback works.
+  // A failed statement leaves the transaction failed: only rollback works.
   c.begin()
   assert_eq(kind_of(c.run("select 1/0")), "Invalid")
   assert_eq(c.status(), "failed")
@@ -72,7 +71,7 @@ fn test_begin_commit_and_rollback() -> ! {
   c.run("drop table tx_a")
   c.close()
 
-  # A closed connection says so.
+  // A closed connection says so.
   assert_eq(outcome(c.begin()), "Unavailable: postgres: the connection is closed")
   match c.status() {
     ok(s) -> panic("status of a closed connection: {s}")
@@ -87,7 +86,7 @@ fn test_savepoints() -> ! {
   c.begin()
   c.exec("insert into tx_b values (1)", [])
 
-  # A name with a quote is still one name.
+  // A name with a quote is still one name.
   c.savepoint("before \"two\"")
   c.exec("insert into tx_b values (2)", [])
   c.rollback_to("before \"two\"")
@@ -105,8 +104,7 @@ fn test_savepoints() -> ! {
   c.close()
 }
 
-
-# ------------------------------------------------------------ transaction(...)
+// ------------------------------------------------------------ transaction(...)
 
 fn move_money(c: postgres.Conn, cents: Int) -> ! {
   c.transaction(fn(tx) -> ! {
@@ -128,13 +126,13 @@ fn test_a_transaction_commits_or_rolls_back_as_a_whole() -> ! {
   move_money(c, 300)
   assert_eq(balances(c), "700 300")
 
-  # Overdrawn: the check fails on the first update, everything is undone,
-  # and the failure keeps its kind (a value the column refuses).
+  // Overdrawn: the check fails on the first update, everything is undone,
+  // and the failure keeps its kind (a value the column refuses).
   assert_eq(outcome(move_money(c, 5000)).starts_with("Invalid: postgres: new row for relation \"accounts\" violates check constraint"), true)
   assert_eq(balances(c), "700 300")
   assert_eq(c.status(), "idle")
 
-  # At an isolation level.
+  // At an isolation level.
   c.transaction_with("serializable", fn(tx) -> ! {
     tx.exec("update accounts set cents = 0 where id = 2", [])
   })
@@ -146,8 +144,7 @@ fn test_a_transaction_commits_or_rolls_back_as_a_whole() -> ! {
   c.close()
 }
 
-
-# ------------------------------------------------------------ server errors
+// ------------------------------------------------------------ server errors
 
 fn raised(c: postgres.Conn, code: String) -> String {
   match c.run("do $$ begin raise exception 'nope' using errcode = '{code}'; end $$") {
@@ -203,8 +200,7 @@ fn test_server_errors_name_what_they_are_about() -> ! {
   c.close()
 }
 
-
-# ------------------------------------------------------------ one, version
+// ------------------------------------------------------------ one, version
 
 fn test_one_row() -> ! {
   let c = db()

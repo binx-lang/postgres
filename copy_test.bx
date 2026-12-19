@@ -1,5 +1,5 @@
-# COPY in and out, and LISTEN/NOTIFY.
-# Run with ./test.sh (a real PostgreSQL in Docker).
+// COPY in and out, and LISTEN/NOTIFY.
+// Run with ./test.sh (a real PostgreSQL in Docker).
 
 import net
 import postgres
@@ -20,8 +20,7 @@ fn message(r: Int!) -> String {
   }
 }
 
-
-# ------------------------------------------------------------ copy
+// ------------------------------------------------------------ copy
 
 fn test_copy_in_and_out() -> ! {
   let c = db()
@@ -32,7 +31,7 @@ fn test_copy_in_and_out() -> ! {
 
   assert_eq(c.copy_out("copy (select * from towns order by population) to stdout with (format csv)"), "Gatineau,291041\nLaval,438366\nMontreal,1762949\n")
 
-  # Row by row, into a channel.
+  // Row by row, into a channel.
   let rows: Channel[String] = channel()
   assert_eq(c.copy_out_to("copy towns to stdout", rows), 3)
   rows.close()
@@ -46,7 +45,7 @@ fn test_copy_in_and_out() -> ! {
   c.close()
 }
 
-# Sends `n` rows, from another process.
+// Sends `n` rows, from another process.
 fn produce(pieces: Channel[String], n: Int) {
   for i in 0..n {
     pieces.send("{i},Saint-Jean-sur-Richelieu number {i}\n")
@@ -58,12 +57,12 @@ fn test_copy_many_rows_from_a_process() -> ! {
   let c = db()
   c.run("drop table if exists many; create table many (n int, name text)")
 
-  # Far more than one batch (64 KB) goes in.
+  // Far more than one batch (64 KB) goes in.
   let pieces: Channel[String] = channel(100)
   spawn produce(pieces, 50000)
   assert_eq(c.copy_in_from("copy many from stdin with (format csv)", pieces), 50000)
 
-  # And comes out, a little at a time.
+  // And comes out, a little at a time.
   let out: Channel[String] = channel()
   assert_eq(c.copy_out_to("copy many to stdout", out), 50000)
   out.close()
@@ -94,14 +93,13 @@ fn test_copy_mistakes() -> ! {
     err(e) -> assert_eq(e.message, "postgres: relation \"nowhere\" does not exist [42P01]")
   }
 
-  # The connection is fine after each.
+  // The connection is fine after each.
   assert_eq(c.one("select 1 as one", []).int("one") ?? 0, 1)
   c.run("drop table bad_towns")
   c.close()
 }
 
-
-# ------------------------------------------------------------ notifications
+// ------------------------------------------------------------ notifications
 
 fn test_listen_and_notify() -> ! {
   let orders = postgres.listen(url(), ["new orders", "refunds"])
@@ -113,14 +111,14 @@ fn test_listen_and_notify() -> ! {
   assert_eq(note.payload, "42")
   assert(note.pid > 0, "no sender pid")
 
-  # Inside a transaction: sent when it commits.
+  // Inside a transaction: sent when it commits.
   c.begin()
   c.notify("refunds", "7")
   assert_eq((orders.notes.receive_within(300) ?? postgres.Notification("", "none yet", 0)).payload, "none yet")
   c.commit()
   assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "", 0)).payload, "7")
 
-  # Stopping closes the channel (within half a second).
+  // Stopping closes the channel (within half a second).
   orders.stop()
   assert_eq((orders.notes.receive_within(3000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
   c.close()
@@ -130,7 +128,7 @@ fn test_a_listener_ends_when_the_server_does() -> ! {
   let orders = postgres.listen(url() + "&application_name=listener", ["orders"])
   let c = db()
 
-  # Wait until it listens, then end its session from the server.
+  // Wait until it listens, then end its session from the server.
   c.notify("orders", "1")
   let _ = orders.notes.receive_within(5000)
   c.exec("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'listener'", [])
@@ -150,8 +148,8 @@ fn test_listen_mistakes() {
   }
 }
 
-# A pretend server that logs the client in, accepts LISTEN, then sends
-# garbage: the listener must end, not crash or hang.
+// A pretend server that logs the client in, accepts LISTEN, then sends
+// garbage: the listener must end, not crash or hang.
 fn garbled(l: net.Listener) {
   match l.accept() {
     none -> {}

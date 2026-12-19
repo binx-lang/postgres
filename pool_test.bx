@@ -1,4 +1,4 @@
-# The connection pool. Run with ./test.sh (a real PostgreSQL in Docker).
+// The connection pool. Run with ./test.sh (a real PostgreSQL in Docker).
 
 import net
 import env
@@ -24,7 +24,7 @@ fn rows_message(r: List[postgres.Row]!) -> String {
   }
 }
 
-# How many sessions the server has for this application name.
+// How many sessions the server has for this application name.
 fn sessions(c: postgres.Conn, app: String) -> Int! {
   c.one("select count(*) as n from pg_stat_activity where application_name = $1", [app]).int("n") ?? -1
 }
@@ -36,8 +36,7 @@ fn worker(db: postgres.Conn, i: Int, done: Channel[Int]) {
   }
 }
 
-
-# ------------------------------------------------------------ sharing
+// ------------------------------------------------------------ sharing
 
 fn test_many_processes_share_a_few_connections() -> ! {
   let db = postgres.pool(url() + "&application_name=shared", 3)
@@ -54,10 +53,10 @@ fn test_many_processes_share_a_few_connections() -> ! {
   }
   assert_eq(sum, 1900)
 
-  # Never more than 3 at once.
+  // Never more than 3 at once.
   assert_eq(sessions(watch, "shared"), 3)
 
-  # Everything else works on a pool too.
+  // Everything else works on a pool too.
   assert_eq(db.status(), "idle")
   assert_eq(db.server_version().starts_with("{env.get("PG_VERSION") ?? "17"}."), true)
   db.run("drop table if exists pooled; create table pooled (n int)")
@@ -73,7 +72,7 @@ fn test_many_processes_share_a_few_connections() -> ! {
   db.run("drop table pooled")
   db.close()
 
-  # Closing the pool closes its connections.
+  // Closing the pool closes its connections.
   time.sleep(200)
   assert_eq(sessions(watch, "shared"), 0)
   watch.close()
@@ -94,7 +93,7 @@ fn test_failures_on_a_pool() -> ! {
     err(e) -> assert_eq(e.message, "postgres: division by zero [22012]")
   }
 
-  # What only works on one connection says so.
+  // What only works on one connection says so.
   match db.prepare("select 1") {
     ok(_) -> panic("prepared on a pool")
     err(e) -> assert_eq(e.message, "postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
@@ -104,7 +103,7 @@ fn test_failures_on_a_pool() -> ! {
     err(e) -> assert_eq(e.message, "postgres: a pool runs statements on many connections: cancel one taken with db.acquire()")
   }
 
-  # After every failure, the pool still works.
+  // After every failure, the pool still works.
   assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
   db.close()
 }
@@ -127,19 +126,18 @@ fn test_pool_mistakes() -> ! {
   c.close()
 }
 
-
-# ------------------------------------------------------------ borrowing by hand
+// ------------------------------------------------------------ borrowing by hand
 
 fn test_acquire_and_give_back() -> ! {
   let db = postgres.pool(url() + "&application_name=borrowed", 1)
 
-  # A prepared statement on a connection of its own.
+  // A prepared statement on a connection of its own.
   let mine = db.acquire()
   let s = mine.prepare("select $1::text as city")
   assert_eq(s.fetch(["Sherbrooke"])[0].string("city") ?? "", "Sherbrooke")
   s.release()
 
-  # Given back inside a transaction: rolled back first.
+  // Given back inside a transaction: rolled back first.
   mine.begin()
   mine.run("create temporary table half_done (n int)")
   mine.close()
@@ -148,7 +146,7 @@ fn test_acquire_and_give_back() -> ! {
   assert_eq(next.status(), "idle")
   assert_eq(rows_message(next.query("select * from half_done", [])), "postgres: relation \"half_done\" does not exist (at character 15 of the SQL) [42P01]")
 
-  # Given back in a failed transaction: rolled back too.
+  // Given back in a failed transaction: rolled back too.
   next.begin()
   let _ = next.run("select 1/0") catch e { 0 }
   next.close()
@@ -161,13 +159,13 @@ fn test_a_broken_connection_is_replaced() -> ! {
   let db = postgres.pool(url() + "&application_name=fragile", 1)
   let admin = postgres.connect(url())
 
-  # Its session ends on the server while it's lent out.
+  // Its session ends on the server while it's lent out.
   let lent = db.acquire()
   admin.exec("select pg_terminate_backend($1)", ["{lent.pid}"])
   time.sleep(100)
   lent.close()
 
-  # The pool closed it, and opens a new one.
+  // The pool closed it, and opens a new one.
   assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
   db.close()
   admin.close()
@@ -194,8 +192,7 @@ fn test_a_connection_lost_during_a_call_is_replaced() -> ! {
   admin.close()
 }
 
-
-# ------------------------------------------------------------ processes that end
+// ------------------------------------------------------------ processes that end
 
 fn take_and_crash(db: postgres.Conn) {
   let c = db.acquire() catch e { panic(e.message) }
@@ -209,7 +206,7 @@ fn test_a_crashed_borrower_doesnt_lose_the_connection() -> ! {
   let p = spawn take_and_crash(db)
   let _ = p.wait()
 
-  # The only connection was closed and replaced: the pool still serves.
+  // The only connection was closed and replaced: the pool still serves.
   assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
   db.close()
 }
@@ -222,7 +219,7 @@ fn test_waiting_for_a_connection() -> ! {
   let db = postgres.pool(url(), 1)
   let held = db.acquire()
 
-  # One waits and is stopped while waiting; another waits its turn.
+  // One waits and is stopped while waiting; another waits its turn.
   let gone = spawn wait_in_line(db, channel())
   time.sleep(100)
   gone.stop()
@@ -249,15 +246,14 @@ fn test_closing_a_pool_while_processes_wait() -> ! {
   db.close()
   assert_eq(out.receive_within(5000) ?? "still waiting", "postgres: the pool is closed")
 
-  # Late callers are told too, and the lent connection closes on return.
+  // Late callers are told too, and the lent connection closes on return.
   assert_eq(rows_message(db.query("select 1", [])), "postgres: the pool is closed")
   held.close()
 }
 
+// ------------------------------------------------------------ a server that stops accepting
 
-# ------------------------------------------------------------ a server that stops accepting
-
-# Accepts one connection, logs it in, answers one Sync, and stops.
+// Accepts one connection, logs it in, answers one Sync, and stops.
 fn one_shot(l: net.Listener) {
   match l.accept() {
     none -> {}

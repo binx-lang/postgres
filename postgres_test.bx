@@ -1,5 +1,5 @@
-# Tests against a real PostgreSQL: run them with ./test.sh, which starts one
-# in Docker on 127.0.0.1:55432.
+// Tests against a real PostgreSQL: run them with ./test.sh, which starts one
+// in Docker on 127.0.0.1:55432.
 
 import net
 import postgres
@@ -57,7 +57,7 @@ fn rows(c: postgres.Conn, sql: String, params: List[String?]) -> List[postgres.R
   }
 }
 
-# ------------------------------------------------------------ logging in
+// ------------------------------------------------------------ logging in
 
 fn test_every_login_method() {
   let ca = "&sslrootcert=testdata/ca.pem"
@@ -81,7 +81,7 @@ fn test_login_failures() {
   assert_eq(connected("postgres://trust_user@127.0.0.1:1/shop"), "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
 }
 
-# The address the server sees the tests coming from (Docker's gateway).
+// The address the server sees the tests coming from (Docker's gateway).
 fn host_seen() -> String {
   let c = db()
   let r = rows(c, "select host(inet_client_addr()) as h", [])
@@ -90,8 +90,8 @@ fn host_seen() -> String {
 }
 
 fn test_certificates_are_checked() {
-  # Without the test certificate authority, the server's certificate isn't
-  # trusted: prefer doesn't fall back to plain text on a bad certificate.
+  // Without the test certificate authority, the server's certificate isn't
+  // trusted: prefer doesn't fall back to plain text on a bad certificate.
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=require&sslrootcert=testdata/stranger-ca.pem")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
   assert_eq(connected(url("scram_user", "x", "?sslrootcert=testdata/missing.pem")), "postgres: could not read the certificate authorities \"testdata/missing.pem\": no such file")
@@ -108,17 +108,17 @@ fn test_addresses() {
   assert_eq(connected("postgres://a@localhost/shop?timeout=soon"), "postgres: timeout must be a whole number, not \"soon\"")
   assert_eq(connected("postgres://a@localhost/shop?connect_timeout=-1"), "postgres: connect_timeout must be a whole number, not \"-1\"")
   assert_eq(connected("postgres://a@localhost/shop?sslmode"), "postgres: sslmode must be disable, prefer or require, not \"\"")
-  # Defaults: localhost, port 5432, the database named after the user.
+  // Defaults: localhost, port 5432, the database named after the user.
   assert_eq(connected("postgres://a@nowhere.invalid/shop").contains("nowhere.invalid:5432"), true)
   assert_eq(connected("postgres://trust_user@:1?sslmode=disable"), "postgres: could not connect to localhost:1: connection refused (nothing is listening on that port)")
   assert_eq(connected("postgres://trust_user:@127.0.0.1:55432?sslmode=disable"), "postgres: database \"trust_user\" does not exist [3D000]")
-  # Escapes that aren't %XX stay as they are.
+  // Escapes that aren't %XX stay as they are.
   assert_eq(connected("postgres://trust_user@127.0.0.1:55432/sh%zzop%?sslmode=disable"), "postgres: database \"sh%zzop%\" does not exist [3D000]")
   assert_eq(connected("postgres://trust_user@127.0.0.1:55432/%FF?sslmode=disable"), "postgres: database \"%FF\" does not exist [3D000]")
   assert_eq(connected("postgres://trust_user@127.0.0.1:55432/caf%c3%a9?sslmode=disable"), "postgres: database \"café\" does not exist [3D000]")
 }
 
-# ------------------------------------------------------------ queries
+// ------------------------------------------------------------ queries
 
 fn test_values_types_and_nulls() {
   let c = db()
@@ -136,7 +136,7 @@ fn test_values_types_and_nulls() {
   assert_eq("{row.decimal("nothing") ?? 7}", "7")
   assert_eq(row.bool("nothing") ?? true, true)
   assert_eq(row.columns_of().join(","), "city,n,f,price,yes,nothing")
-  # A value can never change what the SQL does.
+  // A value can never change what the SQL does.
   let sneaky = rows(c, "select $1::text as v", ["x'; drop table users; --"])
   assert_eq(sneaky[0].string("v") ?? "", "x'; drop table users; --")
   c.close()
@@ -154,12 +154,12 @@ fn test_tables_rows_and_counts() {
   assert_eq(r[2].int("population") ?? -1, -1)
   assert_eq(rows(c, "select * from cities where name = $1", ["Toronto"]).len(), 0)
   assert_eq(count_error(c.exec("delete from cities where province is null", [])), "ok: 1")
-  # Transactions are plain SQL.
+  // Transactions are plain SQL.
   assert_eq(count_error(c.run("begin")), "ok: 0")
   assert_eq(count_error(c.exec("delete from cities", [])), "ok: 2")
   assert_eq(count_error(c.run("rollback")), "ok: 0")
   assert_eq(rows(c, "select count(*) as n from cities", [])[0].int("n") ?? 0, 2)
-  # A big result arrives in many pieces.
+  // A big result arrives in many pieces.
   let many = rows(c, "select g as n, repeat('x', 100) as pad from generate_series(1, 20000) g", [])
   assert_eq(many.len(), 20000)
   assert_eq(many[19999].int("n") ?? 0, 20000)
@@ -179,12 +179,12 @@ fn test_errors_from_the_server() {
   assert_eq(count_error(c.run("select * from nowhere")).starts_with("postgres: relation \"nowhere\" does not exist"), true)
   assert_eq(error_of(c.query("select 1 as x", ["extra"])), "postgres: bind message supplies 1 parameters, but prepared statement \"\" requires 0 [08P01]")
   assert_eq(error_of(c.query("select 1", list_of(70000))), "postgres: at most 65535 values in one statement, got 70000")
-  # The connection still works after an error.
+  // The connection still works after an error.
   assert_eq(rows(c, "select 1 as one", [])[0].int("one") ?? 0, 1)
   assert_eq(count_error(c.run("")), "ok: 0")
   must(c.run("drop table people"))
   c.close()
-  # And reports when it is closed.
+  // And reports when it is closed.
   assert_eq(error_of(c.query("select 1", [])), "postgres: the connection is closed")
   assert_eq(count_error(c.run("select 1")), "postgres: the connection is closed")
 }
@@ -204,17 +204,17 @@ fn test_raised_hints_and_notices() {
   c.close()
 }
 
-# test-panic: postgres: column "word" holds "abc", not an Int
+// test-panic: postgres: column "word" holds "abc", not an Int
 fn test_reading_rows_wrongly_stops_the_program() {
-  # Asking for a column that isn't there, or a type it doesn't hold, is a
-  # bug in the program: it stops with what went wrong.
+  // Asking for a column that isn't there, or a type it doesn't hold, is a
+  // bug in the program: it stops with what went wrong.
   let c = db()
   let r = rows(c, "select 'abc' as word", [])
   c.close()
   r[0].int("word")
 }
 
-# test-panic: postgres: no column "c" in this row (its columns: a, b)
+// test-panic: postgres: no column "c" in this row (its columns: a, b)
 fn test_missing_column() {
   let c = db()
   let r = rows(c, "select 1 as a, 2 as b", [])
@@ -222,7 +222,7 @@ fn test_missing_column() {
   r[0].string("c")
 }
 
-# test-panic: postgres: column "v" holds "x", not a Float
+// test-panic: postgres: column "v" holds "x", not a Float
 fn test_wrong_float() {
   let c = db()
   let r = rows(c, "select 'x' as v", [])
@@ -230,7 +230,7 @@ fn test_wrong_float() {
   r[0].float("v")
 }
 
-# test-panic: postgres: column "v" holds "x", not a Decimal
+// test-panic: postgres: column "v" holds "x", not a Decimal
 fn test_wrong_decimal() {
   let c = db()
   let r = rows(c, "select 'x' as v", [])
@@ -238,7 +238,7 @@ fn test_wrong_decimal() {
   r[0].decimal("v")
 }
 
-# test-panic: postgres: column "v" holds "yes", not a Bool
+// test-panic: postgres: column "v" holds "yes", not a Bool
 fn test_wrong_bool() {
   let c = db()
   let r = rows(c, "select 'yes' as v", [])
@@ -246,13 +246,13 @@ fn test_wrong_bool() {
   r[0].bool("v")
 }
 
-# ------------------------------------------------------------ odd servers
-#
-# A real PostgreSQL never does these, but a broken server, a proxy or an
-# attacker might: each must end in a clear error, never a crash or a hang.
+// ------------------------------------------------------------ odd servers
+//
+// A real PostgreSQL never does these, but a broken server, a proxy or an
+// attacker might: each must end in a clear error, never a crash or a hang.
 
-# A pretend server: for each of `answers`, reads a message from the client
-# and sends it; an empty answer closes the connection at once instead.
+// A pretend server: for each of `answers`, reads a message from the client
+// and sends it; an empty answer closes the connection at once instead.
 fn fake(l: net.Listener, answers: List[Bytes]) {
   match l.accept() {
     none -> {}
@@ -271,7 +271,7 @@ fn fake(l: net.Listener, answers: List[Bytes]) {
   }
 }
 
-# Connects through a pretend server and gives the error, or "connected".
+// Connects through a pretend server and gives the error, or "connected".
 fn against(port: Int, extra: String, answers: List[Bytes]) -> String {
   match net.listen(port) {
     none -> "port {port} is taken"
@@ -326,8 +326,8 @@ fn test_odd_logins() {
   assert_eq(against(55518, off, [postgres.message(69, postgres.zero())]), "postgres: error [?????]")
 }
 
-# A pretend server that knows SCRAM but not the password: it can't prove
-# it does, so the client refuses it.
+// A pretend server that knows SCRAM but not the password: it can't prove
+// it does, so the client refuses it.
 fn impostor(l: net.Listener) {
   match l.accept() {
     none -> {}
@@ -335,7 +335,7 @@ fn impostor(l: net.Listener) {
       c.read_bytes()
       c.write_bytes(auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()))
       let first = c.read_bytes() ?? nothing()
-      # The client's nonce: the last 24 characters of "n,,n=,r=<nonce>".
+      // The client's nonce: the last 24 characters of "n,,n=,r=<nonce>".
       let nonce = first.slice(first.len() - 24, first.len()).to_string() ?? ""
       c.write_bytes(auth(11, "r={nonce}server,s=c2FsdA==,i=1".to_bytes()))
       c.read_bytes()

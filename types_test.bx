@@ -1,5 +1,5 @@
-# Prepared statements, binary results, and reading every kind of column.
-# Run with ./test.sh (a real PostgreSQL in Docker).
+// Prepared statements, binary results, and reading every kind of column.
+// Run with ./test.sh (a real PostgreSQL in Docker).
 
 import postgres
 import time
@@ -22,7 +22,7 @@ fn missing(t: time.Time?) -> Bool {
   }
 }
 
-# One of each type BinX reads in binary, and their edge values.
+// One of each type BinX reads in binary, and their edge values.
 fn every_type() -> String {
   [
     "select true as yes, false as no, '\\xdeadbeef'::bytea as blob,",
@@ -37,8 +37,7 @@ fn every_type() -> String {
   ].join(" ")
 }
 
-
-# ------------------------------------------------------------ statements
+// ------------------------------------------------------------ statements
 
 fn test_a_prepared_statement_runs_many_times() -> ! {
   let c = db()
@@ -55,7 +54,7 @@ fn test_a_prepared_statement_runs_many_times() -> ! {
   twice.release()
   assert_eq(message(twice.fetch(["1", "Laval"])).starts_with("postgres: prepared statement \"binx_"), true)
 
-  # apply: how many rows changed.
+  // apply: how many rows changed.
   c.run("drop table if exists st_a; create table st_a (n int)")
   let add = c.prepare("insert into st_a values ($1), ($2)")
   assert_eq(add.apply(["1", "2"]), 2)
@@ -76,7 +75,7 @@ fn test_binary_results_read_as_the_server_writes_them() -> ! {
   let text = c.query(every_type(), [])[0]
   let binary = c.prepare(every_type()).fetch([])[0]
 
-  # Every column, read as text, is the same either way.
+  // Every column, read as text, is the same either way.
   for name in text.columns_of() {
     assert_eq(binary.string(name) ?? "NULL", text.string(name) ?? "NULL")
   }
@@ -87,7 +86,7 @@ fn test_binary_results_read_as_the_server_writes_them() -> ! {
   assert_eq(binary.string("forever") ?? "", "infinity")
   assert_eq(binary.string("id") ?? "", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
 
-  # Numbers, booleans and bytes, from binary.
+  // Numbers, booleans and bytes, from binary.
   assert_eq(binary.int("big") ?? 0, 9000000000)
   assert_eq(binary.int("small") ?? 0, -7)
   assert_eq(binary.int("mid") ?? 0, 42)
@@ -97,7 +96,7 @@ fn test_binary_results_read_as_the_server_writes_them() -> ! {
   assert_eq((binary.bytes("blob") ?? "".to_bytes()).hex(), "deadbeef")
   assert_eq(binary.float("half") ?? 0.0, 1.5)
 
-  # Times, from binary and from text: the same moments.
+  // Times, from binary and from text: the same moments.
   for name in ["day", "moon_day", "local", "utc", "moon", "new_year"] {
     let a = binary.timestamp(name) ?? time.Time(0, 0, none)
     let b = text.timestamp(name) ?? time.Time(1, 0, none)
@@ -110,29 +109,28 @@ fn test_binary_results_read_as_the_server_writes_them() -> ! {
   c.close()
 }
 
-# test-panic: postgres: column "forever" holds "infinity", not a time BinX can hold (1677 to 2262)
+// test-panic: postgres: column "forever" holds "infinity", not a time BinX can hold (1677 to 2262)
 fn test_an_infinite_date_isnt_a_time() {
   let c = db() catch e { panic(e.message) }
   let row = (c.prepare(every_type()) catch e { panic(e.message) }).fetch([]) catch e { panic(e.message) }
   let _ = row[0].timestamp("forever")
 }
 
-# test-panic: postgres: column "later" holds "infinity", not a time BinX can hold (1677 to 2262)
+// test-panic: postgres: column "later" holds "infinity", not a time BinX can hold (1677 to 2262)
 fn test_an_infinite_timestamp_isnt_a_time() {
   let c = db() catch e { panic(e.message) }
   let row = (c.prepare(every_type()) catch e { panic(e.message) }).fetch([]) catch e { panic(e.message) }
   let _ = row[0].timestamp("later")
 }
 
-# test-panic: postgres: column "later" holds "infinity", not a time
+// test-panic: postgres: column "later" holds "infinity", not a time
 fn test_an_infinite_timestamp_in_text_isnt_a_time() {
   let c = db() catch e { panic(e.message) }
   let row = c.query(every_type(), []) catch e { panic(e.message) }
   let _ = row[0].timestamp("later")
 }
 
-
-# ------------------------------------------------------------ arrays and bytes
+// ------------------------------------------------------------ arrays and bytes
 
 fn test_arrays_and_bytea() -> ! {
   let c = db()
@@ -148,7 +146,7 @@ fn test_arrays_and_bytea() -> ! {
   assert_eq((row.list("empty") ?? ["x"]).len(), 0)
   assert_eq((row.list("ns") ?? [])[1] ?? "", "2")
 
-  # Writing them: postgres.array and postgres.bytea.
+  // Writing them: postgres.array and postgres.bytea.
   let back = c.one("select $1::text[] as words, $2::bytea as blob, $3::text[] as missing", [postgres.array(["Montreal", none, "a \"b\" \\c"]), postgres.bytea("é\n".to_bytes()), none])
   let again = back.list("words") ?? []
   assert_eq(again[0] ?? "", "Montreal")
@@ -161,28 +159,28 @@ fn test_arrays_and_bytea() -> ! {
   c.close()
 }
 
-# test-panic: postgres: column "grid" holds "{{1,2},{3,4}}", not a one-dimensional array
+// test-panic: postgres: column "grid" holds "{{1,2},{3,4}}", not a one-dimensional array
 fn test_a_grid_isnt_a_list() {
   let c = db() catch e { panic(e.message) }
   let row = c.one("select array[[1, 2], [3, 4]] as grid", []) catch e { panic(e.message) }
   let _ = row.list("grid")
 }
 
-# test-panic: postgres: column "word" holds "abc", not an array
+// test-panic: postgres: column "word" holds "abc", not an array
 fn test_text_isnt_a_list() {
   let c = db() catch e { panic(e.message) }
   let row = c.one("select 'abc' as word", []) catch e { panic(e.message) }
   let _ = row.list("word")
 }
 
-# test-panic: postgres: column "word" holds "abc", not a bytea
+// test-panic: postgres: column "word" holds "abc", not a bytea
 fn test_text_isnt_bytes() {
   let c = db() catch e { panic(e.message) }
   let row = c.one("select 'abc' as word", []) catch e { panic(e.message) }
   let _ = row.bytes("word")
 }
 
-# test-panic: postgres: column "far" holds "3000-01-01", not a time BinX can hold (1677 to 2262)
+// test-panic: postgres: column "far" holds "3000-01-01", not a time BinX can hold (1677 to 2262)
 fn test_a_date_too_far_isnt_a_time() {
   let c = db() catch e { panic(e.message) }
   let s = c.prepare("select date '3000-01-01' as far") catch e { panic(e.message) }

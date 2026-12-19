@@ -172,7 +172,7 @@ A statement belongs to the connection that prepared it. On a pool, take one conn
 let db = postgres.pool(url, 10)
 
 for request in requests {
-  spawn handle(db, request)        # each process uses db as usual
+  spawn handle(db, request)        // each process uses db as usual
 }
 ```
 
@@ -265,8 +265,8 @@ After a failed statement, the connection stays usable.
 **SQL built from text is still yours to get right.** This is unsafe, as in any language:
 
 ```
-db.query("select * from users where name = '{name}'", [])      # don't
-db.query("select * from users where name = $1", [name])        # do
+db.query("select * from users where name = '{name}'", [])      // don't
+db.query("select * from users where name = $1", [name])        // do
 ```
 
 Names (tables, columns) can't be `$1` values in SQL. When a name comes from outside, quote it with `postgres.identifier(name)`, which doubles any quote inside so it can't end the name early:
