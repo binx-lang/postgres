@@ -1,39 +1,41 @@
-# postgres: a PostgreSQL client, written in BinX.
-#
-#   import postgres
-#
-#   fn main() -> ! {
-#     let db = postgres.connect("postgres://binx:secret@localhost:5432/shop")
-#
-#     for row in db.query("select id, name from users where city = $1", ["Montreal"]) {
-#       print("{row.int("id") ?? 0}: {row.string("name") ?? "?"}")
-#     }
-#
-#     db.close()
-#   }
-#
-# Values always travel apart from the SQL ($1, $2, ...), so they can never
-# change what a query does: no SQL injection. TLS certificates are always
-# checked. A connection serves one process at a time; `postgres.pool`
-# gives a connection that many processes share, borrowing a real one for
-# each call.
-#
-# The file reads top to bottom:
-#
-#   types            what a connection, a row and a statement hold
-#   connecting       addresses, TLS, logging in
-#   queries          query, one, exec, run
-#   transactions     begin, commit, rollback, savepoints, transaction(...)
-#   statements       prepare once, run many times (with binary results)
-#   copy             COPY in and out, for millions of rows
-#   notifications    LISTEN and NOTIFY
-#   cancelling       time limits, and stopping a statement that runs
-#   the pool         one process lending connections to many
-#   rows             reading columns as BinX values
-#   values           writing BinX values as parameters
-#   server errors    from a SQLSTATE code to a BinX failure kind
-#   the wire         PostgreSQL's messages, byte by byte
-#   addresses        postgres://user:password@host:port/database?...
+/*
+  postgres: a PostgreSQL client, written in BinX.
+
+    import postgres
+
+    fn main() -> ! {
+      let db = postgres.connect("postgres://binx:secret@localhost:5432/shop")
+
+      for row in db.query("select id, name from users where city = $1", ["Montreal"]) {
+        print("{row.int("id") ?? 0}: {row.string("name") ?? "?"}")
+      }
+
+      db.close()
+    }
+
+  Values always travel apart from the SQL ($1, $2, ...), so they can never
+  change what a query does: no SQL injection. TLS certificates are always
+  checked. A connection serves one process at a time; `postgres.pool`
+  gives a connection that many processes share, borrowing a real one for
+  each call.
+
+  The file reads top to bottom:
+
+    types            what a connection, a row and a statement hold
+    connecting       addresses, TLS, logging in
+    queries          query, one, exec, run
+    transactions     begin, commit, rollback, savepoints, transaction(...)
+    statements       prepare once, run many times (with binary results)
+    copy             COPY in and out, for millions of rows
+    notifications    LISTEN and NOTIFY
+    cancelling       time limits, and stopping a statement that runs
+    the pool         one process lending connections to many
+    rows             reading columns as BinX values
+    values           writing BinX values as parameters
+    server errors    from a SQLSTATE code to a BinX failure kind
+    the wire         PostgreSQL's messages, byte by byte
+    addresses        postgres://user:password@host:port/database?...
+*/
 
 import base64
 import crypto
@@ -167,21 +169,23 @@ type Key {
 
 # ================================================================ connecting
 
-# Connects to the database at `url`:
-#
-#   postgres://user:password@host:port/database?sslmode=require
-#
-# Settings after `?`:
-#
-#   sslmode            prefer (the default: TLS when the server offers it),
-#                      require (TLS or nothing), or disable
-#   sslrootcert        a PEM file of certificate authorities to trust,
-#                      instead of the system's
-#   connect_timeout    seconds to reach the server and log in
-#   statement_timeout  milliseconds a statement may run (the server stops it)
-#   timeout            milliseconds BinX waits for each answer; past it, the
-#                      statement is cancelled and the call fails
-#   application_name   shown in pg_stat_activity (default: binx)
+/*
+  Connects to the database at `url`:
+
+    postgres://user:password@host:port/database?sslmode=require
+
+  Settings after `?`:
+
+    sslmode            prefer (the default: TLS when the server offers it),
+                       require (TLS or nothing), or disable
+    sslrootcert        a PEM file of certificate authorities to trust,
+                       instead of the system's
+    connect_timeout    seconds to reach the server and log in
+    statement_timeout  milliseconds a statement may run (the server stops it)
+    timeout            milliseconds BinX waits for each answer; past it, the
+                       statement is cancelled and the call fails
+    application_name   shown in pg_stat_activity (default: binx)
+*/
 fn connect(url: String) -> Conn! {
   open(parse_url(url))
 }
@@ -676,16 +680,18 @@ fn release_savepoint(db: Conn, name: String) -> ! {
   run(db, "release savepoint {identifier(name)}")
 }
 
-# Runs `work` in a transaction: committed if it succeeds, rolled back if
-# it fails (and its failure passes up, unchanged). The way to write a
-# transaction that can't be left open by mistake:
-#
-#   db.transaction(fn(tx) -> ! {
-#     tx.exec("update accounts set cents = cents - $1 where id = $2", [amount, from])
-#     tx.exec("update accounts set cents = cents + $1 where id = $2", [amount, to])
-#   })
-#
-# On a pool, the whole transaction runs on one borrowed connection.
+/*
+  Runs `work` in a transaction: committed if it succeeds, rolled back if
+  it fails (and its failure passes up, unchanged). The way to write a
+  transaction that can't be left open by mistake:
+
+    db.transaction(fn(tx) -> ! {
+      tx.exec("update accounts set cents = cents - $1 where id = $2", [amount, from])
+      tx.exec("update accounts set cents = cents + $1 where id = $2", [amount, to])
+    })
+
+  On a pool, the whole transaction runs on one borrowed connection.
+*/
 fn transaction(db: Conn, work: fn(Conn) -> !) -> ! {
   transaction_with(db, "", work)
 }
@@ -761,19 +767,21 @@ fn identifier(name: String) -> String {
 
 # ================================================================ statements
 
-# Prepares `sql` once on the server, to run many times with different
-# values: faster for a statement that runs often, and its results come in
-# binary where BinX reads that type's binary form (numbers, booleans,
-# bytea, uuid, dates and timestamps).
-#
-#   let find = db.prepare("select name from users where id = $1")
-#   for id in ids {
-#     print(find.fetch(["{id}"])[0].string("name") ?? "?")
-#   }
-#   find.release()
-#
-# A statement belongs to the connection that prepared it: on a pool, take
-# one with `acquire` first.
+/*
+  Prepares `sql` once on the server, to run many times with different
+  values: faster for a statement that runs often, and its results come in
+  binary where BinX reads that type's binary form (numbers, booleans,
+  bytea, uuid, dates and timestamps).
+
+    let find = db.prepare("select name from users where id = $1")
+    for id in ids {
+      print(find.fetch(["{id}"])[0].string("name") ?? "?")
+    }
+    find.release()
+
+  A statement belongs to the connection that prepared it: on a pool, take
+  one with `acquire` first.
+*/
 fn prepare(db: Conn, sql: String) -> Statement! {
   match db.link {
     Pooled(_) -> return Invalid("postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
@@ -875,12 +883,14 @@ fn binary_type(t: Int) -> Bool {
 
 # ================================================================ copy
 
-# COPY ... FROM STDIN: sends `data` (each piece in the format the COPY asks
-# for, usually lines of CSV ending in "\n") and gives how many rows went
-# in. The fastest way to load many rows.
-#
-#   db.copy_in("copy cities (name, population) from stdin with (format csv)",
-#              ["Montreal,1762949\n", "Laval,438366\n"])
+/*
+  COPY ... FROM STDIN: sends `data` (each piece in the format the COPY asks
+  for, usually lines of CSV ending in "\n") and gives how many rows went
+  in. The fastest way to load many rows.
+
+    db.copy_in("copy cities (name, population) from stdin with (format csv)",
+               ["Montreal,1762949\n", "Laval,438366\n"])
+*/
 fn copy_in(db: Conn, sql: String, data: List[String]) -> Int! {
   let pieces: Channel[String] = channel()
 
@@ -1025,15 +1035,17 @@ fn notify(db: Conn, channel: String, payload: String) -> ! {
   exec(db, "select pg_notify($1, $2)", [channel, payload])
 }
 
-# Listens on `channels` with a connection of its own, owned by a new
-# process. Each notification arrives on `listener.notes`:
-#
-#   let orders = postgres.listen(url, ["new_orders"])
-#   for note in orders.notes {
-#     print("order {note.payload}")
-#   }
-#
-# The channel closes when the connection is lost, or after `stop()`.
+/*
+  Listens on `channels` with a connection of its own, owned by a new
+  process. Each notification arrives on `listener.notes`:
+
+    let orders = postgres.listen(url, ["new_orders"])
+    for note in orders.notes {
+      print("order {note.payload}")
+    }
+
+  The channel closes when the connection is lost, or after `stop()`.
+*/
 fn listen(url: String, channels: List[String]) -> Listener! {
   let db = connect(url)
 
@@ -1148,20 +1160,22 @@ fn after(ms: Int) -> Int {
 
 # ================================================================ the pool
 
-# A pool: up to `size` connections to `url`, shared by every process. It's
-# a Conn, so the code is the same with or without one:
-#
-#   let db = postgres.pool(url, 10)
-#   spawn handle(db, request)        # each process uses it as usual
-#
-# Each call (query, exec, run, transaction, copy) borrows a connection and
-# gives it back when done; a process waits while all are busy. One that
-# comes back broken is closed and replaced, one left inside a transaction
-# is rolled back, and one held by a process that crashes is closed, so no
-# connection is ever lost.
-#
-# One connection opens at once, so a wrong address fails here; the others
-# open when they're needed.
+/*
+  A pool: up to `size` connections to `url`, shared by every process. It's
+  a Conn, so the code is the same with or without one:
+
+    let db = postgres.pool(url, 10)
+    spawn handle(db, request)        # each process uses it as usual
+
+  Each call (query, exec, run, transaction, copy) borrows a connection and
+  gives it back when done; a process waits while all are busy. One that
+  comes back broken is closed and replaced, one left inside a transaction
+  is rolled back, and one held by a process that crashes is closed, so no
+  connection is ever lost.
+
+  One connection opens at once, so a wrong address fails here; the others
+  open when they're needed.
+*/
 fn pool(url: String, size: Int) -> Conn! {
   if size < 1 {
     return Invalid("postgres: a pool needs at least 1 connection, got {size}")
@@ -1749,19 +1763,21 @@ fn array(items: List[String?]) -> String {
 
 # ================================================================ server errors
 
-# An ErrorResponse as a failure of the right kind, so a web server answers
-# with the right status by itself:
-#
-#   23505, 23503, 40xxx     Conflict       unique, foreign key, run it again
-#   22xxx, 23xxx            Invalid        a value the column refuses
-#   28xxx                   Unauthorized   login refused
-#   42501                   Forbidden      no permission
-#   08xxx, 53xxx, 57xxx     Unavailable    connection, resources, shutdown
-#   anything else           Failed
-#
-# The message holds the server's text, detail and hint, and the SQLSTATE
-# code in brackets. `e.fields` has "code", and "constraint", "table",
-# "column" and "schema" when the server names them.
+/*
+  An ErrorResponse as a failure of the right kind, so a web server answers
+  with the right status by itself:
+
+    23505, 23503, 40xxx     Conflict       unique, foreign key, run it again
+    22xxx, 23xxx            Invalid        a value the column refuses
+    28xxx                   Unauthorized   login refused
+    42501                   Forbidden      no permission
+    08xxx, 53xxx, 57xxx     Unavailable    connection, resources, shutdown
+    anything else           Failed
+
+  The message holds the server's text, detail and hint, and the SQLSTATE
+  code in brackets. `e.fields` has "code", and "constraint", "table",
+  "column" and "schema" when the server names them.
+*/
 fn raise(body: Bytes) -> ! {
   var f: Map[String, String] = {}
   var at = 0
@@ -1859,15 +1875,17 @@ fn recv(link: Link, deadline: Int) -> Bytes?! {
   got
 }
 
-# Messages, until one of the kinds in `stop` (and it). `rest` is what was
-# read past the previous batch. A 0 in `stop` returns as soon as any whole
-# message arrived, for answers too long to hold at once (COPY).
-#
-# Past `deadline`, the statement is cancelled (with `key`) and the server
-# gets two more seconds to end it: the call fails with Unavailable, and
-# the connection stays usable. Failures the connection doesn't recover
-# from (closed, a malformed message, no answer even to the cancel) are
-# marked {"broken": "yes"}: close that connection.
+/*
+  Messages, until one of the kinds in `stop` (and it). `rest` is what was
+  read past the previous batch. A 0 in `stop` returns as soon as any whole
+  message arrived, for answers too long to hold at once (COPY).
+
+  Past `deadline`, the statement is cancelled (with `key`) and the server
+  gets two more seconds to end it: the call fails with Unavailable, and
+  the connection stays usable. Failures the connection doesn't recover
+  from (closed, a malformed message, no answer even to the cancel) are
+  marked {"broken": "yes"}: close that connection.
+*/
 fn receive(link: Link, rest: Bytes, stop: List[Int], deadline: Int, key: Key?) -> Batch! {
   var msgs: List[Msg] = []
   var buf = rest
