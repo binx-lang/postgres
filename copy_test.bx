@@ -1,0 +1,177 @@
+# COPY in and out, and LISTEN/NOTIFY.
+# Run with ./test.sh (a real PostgreSQL in Docker).
+
+import net
+import postgres
+import time
+
+fn url() -> String {
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+}
+
+fn db() -> postgres.Conn! {
+  postgres.connect(url())
+}
+
+fn message(r: Int!) -> String {
+  match r {
+    ok(n) -> "ok: {n}"
+    err(e) -> e.message
+  }
+}
+
+
+# ------------------------------------------------------------ copy
+
+fn test_copy_in_and_out() -> ! {
+  let c = db()
+  c.run("drop table if exists towns; create table towns (name text, population int)")
+
+  let n = c.copy_in("copy towns from stdin with (format csv)", ["Montreal,1762949\n", "Laval,438366\n", "Gatineau,291041\n"])
+  assert_eq(n, 3)
+
+  assert_eq(c.copy_out("copy (select * from towns order by population) to stdout with (format csv)"), "Gatineau,291041\nLaval,438366\nMontreal,1762949\n")
+
+  # Row by row, into a channel.
+  let rows: Channel[String] = channel()
+  assert_eq(c.copy_out_to("copy towns to stdout", rows), 3)
+  rows.close()
+  var lines = 0
+  for _ in rows {
+    lines += 1
+  }
+  assert_eq(lines, 3)
+
+  c.run("drop table towns")
+  c.close()
+}
+
+# Sends `n` rows, from another process.
+fn produce(pieces: Channel[String], n: Int) {
+  for i in 0..n {
+    pieces.send("{i},Saint-Jean-sur-Richelieu number {i}\n")
+  }
+  pieces.close()
+}
+
+fn test_copy_many_rows_from_a_process() -> ! {
+  let c = db()
+  c.run("drop table if exists many; create table many (n int, name text)")
+
+  # Far more than one batch (64 KB) goes in.
+  let pieces: Channel[String] = channel(100)
+  spawn produce(pieces, 50000)
+  assert_eq(c.copy_in_from("copy many from stdin with (format csv)", pieces), 50000)
+
+  # And comes out, a little at a time.
+  let out: Channel[String] = channel()
+  assert_eq(c.copy_out_to("copy many to stdout", out), 50000)
+  out.close()
+  var total = 0
+  for line in out {
+    total += line.len()
+  }
+  assert(total > 1000000, "only {total} bytes came out")
+
+  c.run("drop table many")
+  c.close()
+}
+
+fn test_copy_mistakes() -> ! {
+  let c = db()
+  c.run("drop table if exists bad_towns; create table bad_towns (name text, population int)")
+
+  assert_eq(message(c.copy_in("select 1", [])), "postgres: copy_in needs a COPY ... FROM STDIN statement")
+  assert_eq(message(c.copy_in("copy nowhere from stdin", [])), "postgres: relation \"nowhere\" does not exist [42P01]")
+  assert_eq(message(c.copy_in("copy bad_towns from stdin with (format csv)", ["Montreal,many\n"])).starts_with("postgres: invalid input syntax for type integer: \"many\""), true)
+
+  match c.copy_out("select 1") {
+    ok(_) -> panic("copy_out ran a select")
+    err(e) -> assert_eq(e.message, "postgres: copy_out needs a COPY ... TO STDOUT statement")
+  }
+  match c.copy_out("copy nowhere to stdout") {
+    ok(_) -> panic("copied nothing")
+    err(e) -> assert_eq(e.message, "postgres: relation \"nowhere\" does not exist [42P01]")
+  }
+
+  # The connection is fine after each.
+  assert_eq(c.one("select 1 as one", []).int("one") ?? 0, 1)
+  c.run("drop table bad_towns")
+  c.close()
+}
+
+
+# ------------------------------------------------------------ notifications
+
+fn test_listen_and_notify() -> ! {
+  let orders = postgres.listen(url(), ["new orders", "refunds"])
+  let c = db()
+
+  c.notify("new orders", "42")
+  let note = orders.notes.receive_within(5000) ?? postgres.Notification("", "", 0)
+  assert_eq(note.channel, "new orders")
+  assert_eq(note.payload, "42")
+  assert(note.pid > 0, "no sender pid")
+
+  # Inside a transaction: sent when it commits.
+  c.begin()
+  c.notify("refunds", "7")
+  assert_eq((orders.notes.receive_within(300) ?? postgres.Notification("", "none yet", 0)).payload, "none yet")
+  c.commit()
+  assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "", 0)).payload, "7")
+
+  # Stopping closes the channel (within half a second).
+  orders.stop()
+  assert_eq((orders.notes.receive_within(3000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
+  c.close()
+}
+
+fn test_a_listener_ends_when_the_server_does() -> ! {
+  let orders = postgres.listen(url() + "&application_name=listener", ["orders"])
+  let c = db()
+
+  # Wait until it listens, then end its session from the server.
+  c.notify("orders", "1")
+  let _ = orders.notes.receive_within(5000)
+  c.exec("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'listener'", [])
+
+  assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
+  c.close()
+}
+
+fn test_listen_mistakes() {
+  match postgres.listen("postgres://nobody@127.0.0.1:1/shop", ["x"]) {
+    ok(_) -> panic("listened to nothing")
+    err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
+  }
+  match postgres.listen(url(), [""]) {
+    ok(_) -> panic("listened to a channel with no name")
+    err(e) -> assert_eq(e.message.starts_with("postgres: zero-length delimited identifier"), true)
+  }
+}
+
+# A pretend server that logs the client in, accepts LISTEN, then sends
+# garbage: the listener must end, not crash or hang.
+fn garbled(l: net.Listener) {
+  match l.accept() {
+    none -> {}
+    some(c) -> {
+      let _ = c.read_bytes()
+      c.write_bytes(postgres.message(82, postgres.int32(0)) + postgres.message(90, "I".to_bytes()))
+      let _ = c.read_bytes()
+      c.write_bytes(postgres.message(67, postgres.cstr("LISTEN")) + postgres.message(90, "I".to_bytes()))
+      time.sleep(100)
+      c.write_bytes("A".to_bytes() + postgres.int32(1))
+      time.sleep(1000)
+      c.close()
+    }
+  }
+}
+
+fn test_a_listener_ends_on_garbage() -> ! {
+  let l = net.listen(55531) ?? panic("port 55531 is taken")
+  spawn garbled(l)
+  let orders = postgres.listen("postgres://ana@127.0.0.1:55531/shop?sslmode=disable", ["orders"])
+  assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
+  l.close_listener()
+}

@@ -1,0 +1,191 @@
+# Prepared statements, binary results, and reading every kind of column.
+# Run with ./test.sh (a real PostgreSQL in Docker).
+
+import postgres
+import time
+
+fn db() -> postgres.Conn! {
+  postgres.connect("postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable")
+}
+
+fn message(r: List[postgres.Row]!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn missing(t: time.Time?) -> Bool {
+  match t {
+    some(_) -> false
+    none -> true
+  }
+}
+
+# One of each type BinX reads in binary, and their edge values.
+fn every_type() -> String {
+  [
+    "select true as yes, false as no, '\\xdeadbeef'::bytea as blob,",
+    "9000000000::int8 as big, (-7)::int2 as small, 42 as mid,",
+    "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid as id,",
+    "date '2026-12-19' as day, date '1969-07-20' as moon_day, date '0044-03-15 BC' as ides,",
+    "'infinity'::date as forever, '-infinity'::date as never,",
+    "timestamp '2026-12-19 10:30:00.25' as local, timestamptz '2026-12-19 10:30:00-05' as utc,",
+    "timestamp '1969-07-20 20:17:40.000001' as moon, timestamp '2026-01-01 00:00:00' as new_year,",
+    "'infinity'::timestamp as later, '-infinity'::timestamptz as sooner,",
+    "null::int4 as nothing, 1.5::float8 as half, 'Montréal' as city",
+  ].join(" ")
+}
+
+
+# ------------------------------------------------------------ statements
+
+fn test_a_prepared_statement_runs_many_times() -> ! {
+  let c = db()
+  let twice = c.prepare("select $1::int * 2 as twice, $2::text as city")
+
+  for n in 0..3 {
+    let rows = twice.fetch(["{n}", "Montreal"])
+    assert_eq(rows[0].int("twice") ?? -1, n * 2)
+    assert_eq(rows[0].string("city") ?? "", "Montreal")
+  }
+
+  assert_eq(message(twice.fetch(["1"])), "postgres: this statement takes 2 values, got 1")
+
+  twice.release()
+  assert_eq(message(twice.fetch(["1", "Laval"])).starts_with("postgres: prepared statement \"binx_"), true)
+
+  # apply: how many rows changed.
+  c.run("drop table if exists st_a; create table st_a (n int)")
+  let add = c.prepare("insert into st_a values ($1), ($2)")
+  assert_eq(add.apply(["1", "2"]), 2)
+  assert_eq(add.apply(["3", none]), 2)
+  add.release()
+
+  match c.prepare("selec 1") {
+    ok(_) -> panic("a typo was prepared")
+    err(e) -> assert_eq(e.message, "postgres: syntax error at or near \"selec\" (at character 1 of the SQL) [42601]")
+  }
+
+  c.run("drop table st_a")
+  c.close()
+}
+
+fn test_binary_results_read_as_the_server_writes_them() -> ! {
+  let c = db()
+  let text = c.query(every_type(), [])[0]
+  let binary = c.prepare(every_type()).fetch([])[0]
+
+  # Every column, read as text, is the same either way.
+  for name in text.columns_of() {
+    assert_eq(binary.string(name) ?? "NULL", text.string(name) ?? "NULL")
+  }
+
+  assert_eq(binary.string("ides") ?? "", "0044-03-15 BC")
+  assert_eq(binary.string("moon") ?? "", "1969-07-20 20:17:40.000001")
+  assert_eq(binary.string("utc") ?? "", "2026-12-19 15:30:00+00")
+  assert_eq(binary.string("forever") ?? "", "infinity")
+  assert_eq(binary.string("id") ?? "", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+
+  # Numbers, booleans and bytes, from binary.
+  assert_eq(binary.int("big") ?? 0, 9000000000)
+  assert_eq(binary.int("small") ?? 0, -7)
+  assert_eq(binary.int("mid") ?? 0, 42)
+  assert_eq(binary.int("nothing") ?? -1, -1)
+  assert_eq(binary.bool("yes") ?? false, true)
+  assert_eq(binary.bool("no") ?? true, false)
+  assert_eq((binary.bytes("blob") ?? "".to_bytes()).hex(), "deadbeef")
+  assert_eq(binary.float("half") ?? 0.0, 1.5)
+
+  # Times, from binary and from text: the same moments.
+  for name in ["day", "moon_day", "local", "utc", "moon", "new_year"] {
+    let a = binary.timestamp(name) ?? time.Time(0, 0, none)
+    let b = text.timestamp(name) ?? time.Time(1, 0, none)
+    assert(a.same(b), "{name}: {a.unix_ms()} and {b.unix_ms()}")
+  }
+  assert_eq((binary.timestamp("utc") ?? time.Time(0, 0, none)).hour(), 15)
+  assert_eq((binary.timestamp("moon_day") ?? time.Time(0, 0, none)).unix(), -14256000)
+  assert_eq(missing(binary.timestamp("nothing")), true)
+
+  c.close()
+}
+
+# test-panic: postgres: column "forever" holds "infinity", not a time BinX can hold (1677 to 2262)
+fn test_an_infinite_date_isnt_a_time() {
+  let c = db() catch e { panic(e.message) }
+  let row = (c.prepare(every_type()) catch e { panic(e.message) }).fetch([]) catch e { panic(e.message) }
+  let _ = row[0].timestamp("forever")
+}
+
+# test-panic: postgres: column "later" holds "infinity", not a time BinX can hold (1677 to 2262)
+fn test_an_infinite_timestamp_isnt_a_time() {
+  let c = db() catch e { panic(e.message) }
+  let row = (c.prepare(every_type()) catch e { panic(e.message) }).fetch([]) catch e { panic(e.message) }
+  let _ = row[0].timestamp("later")
+}
+
+# test-panic: postgres: column "later" holds "infinity", not a time
+fn test_an_infinite_timestamp_in_text_isnt_a_time() {
+  let c = db() catch e { panic(e.message) }
+  let row = c.query(every_type(), []) catch e { panic(e.message) }
+  let _ = row[0].timestamp("later")
+}
+
+
+# ------------------------------------------------------------ arrays and bytes
+
+fn test_arrays_and_bytea() -> ! {
+  let c = db()
+
+  let row = c.one("select array['a', 'b c', null, 'q\"uote', 'back\\slash', 'NULL']::text[] as words, '\{\}'::text[] as empty, array[1, 2] as ns", [])
+  let words = row.list("words") ?? []
+  assert_eq(words.len(), 6)
+  assert_eq(words[1] ?? "", "b c")
+  assert_eq(words[2] ?? "null", "null")
+  assert_eq(words[3] ?? "", "q\"uote")
+  assert_eq(words[4] ?? "", "back\\slash")
+  assert_eq(words[5] ?? "null", "NULL")
+  assert_eq((row.list("empty") ?? ["x"]).len(), 0)
+  assert_eq((row.list("ns") ?? [])[1] ?? "", "2")
+
+  # Writing them: postgres.array and postgres.bytea.
+  let back = c.one("select $1::text[] as words, $2::bytea as blob, $3::text[] as missing", [postgres.array(["Montreal", none, "a \"b\" \\c"]), postgres.bytea("é\n".to_bytes()), none])
+  let again = back.list("words") ?? []
+  assert_eq(again[0] ?? "", "Montreal")
+  assert_eq(again[1] ?? "null", "null")
+  assert_eq(again[2] ?? "", "a \"b\" \\c")
+  assert_eq(((back.bytes("blob") ?? "".to_bytes()).to_string()) ?? "", "é\n")
+  assert_eq((back.list("missing") ?? ["x"])[0] ?? "", "x")
+  assert_eq((back.bytes("missing") ?? "x".to_bytes()).hex(), "78")
+
+  c.close()
+}
+
+# test-panic: postgres: column "grid" holds "{{1,2},{3,4}}", not a one-dimensional array
+fn test_a_grid_isnt_a_list() {
+  let c = db() catch e { panic(e.message) }
+  let row = c.one("select array[[1, 2], [3, 4]] as grid", []) catch e { panic(e.message) }
+  let _ = row.list("grid")
+}
+
+# test-panic: postgres: column "word" holds "abc", not an array
+fn test_text_isnt_a_list() {
+  let c = db() catch e { panic(e.message) }
+  let row = c.one("select 'abc' as word", []) catch e { panic(e.message) }
+  let _ = row.list("word")
+}
+
+# test-panic: postgres: column "word" holds "abc", not a bytea
+fn test_text_isnt_bytes() {
+  let c = db() catch e { panic(e.message) }
+  let row = c.one("select 'abc' as word", []) catch e { panic(e.message) }
+  let _ = row.bytes("word")
+}
+
+# test-panic: postgres: column "far" holds "3000-01-01", not a time BinX can hold (1677 to 2262)
+fn test_a_date_too_far_isnt_a_time() {
+  let c = db() catch e { panic(e.message) }
+  let s = c.prepare("select date '3000-01-01' as far") catch e { panic(e.message) }
+  let row = s.fetch([]) catch e { panic(e.message) }
+  let _ = row[0].timestamp("far")
+}

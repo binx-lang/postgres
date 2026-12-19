@@ -1,27 +1,70 @@
-# Creates a table, adds Quebec cities, and reads them back.
-#   cd examples && binx run cities.bx
-# Set DATABASE_URL first, like postgres://user:password@localhost:5432/shop
+# Quebec cities in PostgreSQL: a table, a transaction, a pool shared by
+# several processes, and a notification when the work is done.
+#
+#   cd examples && DATABASE_URL=postgres://user:password@localhost:5432/shop binx run cities.bx
+
 import env
 import postgres
 
 fn main() {
   let url = env.get("DATABASE_URL") ?? "postgres://postgres@localhost:5432/postgres"
-  match setup(url) {
+
+  match tour(url) {
+    ok -> print("done")
     err(e) -> print(e.message)
-    ok -> {}
   }
 }
 
-fn setup(url: String) -> ! {
-  let db = postgres.connect(url)?
-  db.run("create table if not exists cities (name text primary key, population int)")?
-  db.run("begin")?
-  for city in [["Montreal", "1762949"], ["Quebec", "549459"], ["Laval", "438366"]] {
-    db.exec("insert into cities values ($1, $2) on conflict (name) do update set population = $2", [city[0], city[1]])?
+fn tour(url: String) -> ! {
+  # ------------------------------------------------ one connection
+
+  let db = postgres.connect(url)
+  print("PostgreSQL {db.server_version()}")
+
+  db.run("create table if not exists cities (name text primary key, population int, founded date)")
+
+  # All three rows go in, or none does.
+  db.transaction(fn(tx) -> ! {
+    let rows = [["Montreal", "1762949", "1642-05-17"], ["Quebec", "549459", "1608-07-03"], ["Laval", "438366", "1965-08-06"]]
+
+    for city in rows {
+      tx.exec("insert into cities values ($1, $2, $3) on conflict (name) do update set population = $2", [city[0], city[1], city[2]])
+    }
+  })
+
+  # Values travel apart from the SQL: this name is only ever a name.
+  db.exec("delete from cities where name = $1", ["x'; drop table cities; --"])
+
+  # ------------------------------------------------ a pool
+
+  # Ten processes share three connections; each call borrows one.
+  let pool = postgres.pool(url, 3)
+  let done: Channel[String] = channel()
+
+  for min in [100000, 200000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000] {
+    spawn count_above(pool, min, done)
   }
-  db.run("commit")?
-  for row in db.query("select name, population from cities where population > $1 order by population desc", ["500000"])? {
-    print("{row.string("name") ?? "?"}: {row.int("population") ?? 0}")
+  for _ in 0..10 {
+    print(done.receive() ?? "?")
   }
+
+  # ------------------------------------------------ reading back
+
+  let biggest = db.one("select name, population, founded from cities order by population desc limit 1", [])
+  print("biggest: {biggest.string("name") ?? "?"}, {biggest.int("population") ?? 0} people")
+
+  # Notifications reach every connection listening on the channel.
+  db.notify("cities", "loaded")
+
+  pool.close()
   db.close()
+}
+
+fn count_above(pool: postgres.Conn, min: Int, done: Channel[String]) {
+  let line = match pool.one("select count(*) as n from cities where population > $1", ["{min}"]) {
+    ok(row) -> "more than {min}: {row.int("n") ?? 0}"
+    err(e) -> e.message
+  }
+
+  done.send(line)
 }

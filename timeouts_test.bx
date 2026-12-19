@@ -1,0 +1,146 @@
+# Time limits and cancelling. Run with ./test.sh (a real PostgreSQL in
+# Docker); pretend servers play the parts a real one never does.
+
+import net
+import postgres
+import time
+
+fn url() -> String {
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+}
+
+fn sleepy(c: postgres.Conn, out: Channel[String]) {
+  match c.query("select pg_sleep(5)", []) {
+    ok(_) -> out.send("finished")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn failure(r: List[postgres.Row]!) -> Error {
+  match r {
+    ok(_) -> panic("it didn't fail")
+    err(e) -> e
+  }
+}
+
+
+# ------------------------------------------------------------ with a real server
+
+fn test_a_slow_statement_is_cancelled() -> ! {
+  let c = postgres.connect(url())
+  let quick = c.with_timeout(200)
+
+  let t0 = time.now_ms()
+  let e = failure(quick.query("select pg_sleep(5)", []))
+  assert_eq(e.message, "postgres: no answer in time: the statement was cancelled")
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert(time.now_ms() - t0 < 3000, "took {time.now_ms() - t0} ms")
+
+  # The connection is still in step: the next statement works.
+  assert_eq(quick.one("select 2 as two", []).int("two") ?? 0, 2)
+
+  # The same from the address, and 0 waits as long as it takes.
+  let limited = postgres.connect(url() + "&timeout=200")
+  assert_eq(failure(limited.query("select pg_sleep(5)", [])).message, "postgres: no answer in time: the statement was cancelled")
+  assert_eq(limited.with_timeout(0).one("select pg_sleep(0.3)::text as slept", []).string("slept") ?? "?", "")
+  limited.close()
+  c.close()
+}
+
+fn test_the_server_enforces_statement_timeout() -> ! {
+  let c = postgres.connect(url() + "&statement_timeout=100&application_name=patient&connect_timeout=5")
+  let e = failure(c.query("select pg_sleep(2)", []))
+  assert_eq(e.message, "postgres: canceling statement due to statement timeout [57014]")
+  assert_eq(c.one("select current_setting('application_name') as app", []).string("app") ?? "", "patient")
+  c.close()
+}
+
+fn test_cancel_from_another_process() -> ! {
+  let c = postgres.connect(url())
+  let out: Channel[String] = channel()
+  spawn sleepy(c, out)
+
+  time.sleep(300)
+  c.cancel()
+  assert_eq(out.receive_within(5000) ?? "still running", "postgres: canceling statement due to user request [57014]")
+  c.close()
+}
+
+fn test_cancel_mistakes() {
+  # Nothing listens on port 1.
+  match postgres.send_cancel(postgres.Key("127.0.0.1", 1, 1, 1)) {
+    ok -> panic("cancelled on nothing")
+    err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
+  }
+}
+
+
+# ------------------------------------------------------------ pretend servers
+
+# Accepts one client, and then says nothing at all for a while.
+fn mute(l: net.Listener) {
+  match l.accept() {
+    none -> {}
+    some(c) -> {
+      time.sleep(4000)
+      c.close()
+    }
+  }
+}
+
+# Logs the client in (with a cancel key), then never answers a query, and
+# doesn't accept the cancel request's connection either.
+fn deaf(l: net.Listener) {
+  match l.accept() {
+    none -> {}
+    some(c) -> {
+      let _ = c.read_bytes()
+      let key = postgres.message(75, postgres.int32(77) + postgres.int32(88))
+      c.write_bytes(postgres.message(82, postgres.int32(0)) + key + postgres.message(90, "I".to_bytes()))
+      let _ = c.read_bytes()
+      time.sleep(6000)
+      c.close()
+    }
+  }
+}
+
+fn test_a_server_that_never_answers_the_login() {
+  let l = net.listen(55541) ?? panic("port 55541 is taken")
+  spawn mute(l)
+
+  let t0 = time.now_ms()
+  match postgres.connect("postgres://ana@127.0.0.1:55541/shop?sslmode=disable&connect_timeout=1") {
+    ok(_) -> panic("logged in to a mute server")
+    err(e) -> {
+      assert_eq(e.message, "postgres: no answer in time: close this connection")
+      assert(time.now_ms() - t0 < 2500, "took {time.now_ms() - t0} ms")
+    }
+  }
+  l.close_listener()
+}
+
+fn test_a_server_that_ignores_the_cancel() {
+  let l = net.listen(55542) ?? panic("port 55542 is taken")
+  spawn deaf(l)
+
+  match postgres.connect("postgres://ana@127.0.0.1:55542/shop?sslmode=disable&timeout=200") {
+    err(e) -> panic(e.message)
+    ok(c) -> {
+      assert_eq(c.pid, 77)
+      let e = failure(c.query("select 1", []))
+      assert_eq(e.message, "postgres: no answer in time: close this connection")
+      assert_eq(e.fields["broken"] ?? "", "yes")
+      c.close()
+    }
+  }
+  l.close_listener()
+}
+
+fn test_a_server_that_cant_be_reached_in_time() {
+  # 192.0.2.1 is reserved for examples: nothing answers there. (Where the
+  # network has no route at all, it fails sooner, with its own reason.)
+  match postgres.connect("postgres://ana@192.0.2.1:5432/shop?connect_timeout=1") {
+    ok(_) -> panic("reached a documentation address")
+    err(e) -> assert_eq(e.message.starts_with("postgres: "), true)
+  }
+}

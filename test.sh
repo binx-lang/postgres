@@ -1,15 +1,31 @@
 #!/bin/sh
-# Runs the package's tests against a real PostgreSQL 17 in Docker, with
+# Runs the package's tests against a real PostgreSQL in Docker, with
 # coverage: ./test.sh [binx test arguments]
+#
+# PostgreSQL 17 by default; another version with PG_VERSION=15 ./test.sh,
+# and every supported version, one after the other, with ./test.sh --all.
 # The server listens on 127.0.0.1:55432, with TLS (testdata's certificates)
 # and one user per login method (testdata/init.sql, testdata/pg_hba.conf).
 set -eu
 cd "$(dirname "$0")"
+
+# Every PostgreSQL version still supported by its developers.
+if [ "${1:-}" = "--all" ]; then
+  shift
+  for v in 14 15 16 17 18; do
+    echo "== PostgreSQL $v"
+    PG_VERSION=$v ./test.sh "$@"
+  done
+  exit 0
+fi
+
+version=${PG_VERSION:-17}
+export PG_VERSION=$version
 name=binx-postgres-test
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" -p 127.0.0.1:55432:5432 \
   -e POSTGRES_PASSWORD=admin -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
-  -v "$PWD/testdata:/testdata:ro" postgres:17-alpine \
+  -v "$PWD/testdata:/testdata:ro" "postgres:$version-alpine" \
   sh -c 'cp /testdata/server.pem /testdata/server.key /testdata/ca.pem /tmp/ \
     && chown postgres /tmp/server.key && chmod 600 /tmp/server.key \
     && cp /testdata/init.sql /docker-entrypoint-initdb.d/ \
@@ -23,3 +39,11 @@ until docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres 2>/dev/null && 
   sleep 0.5
 done
 binx test --coverage --min 100 "$@"
+
+# The example program runs too, against the same server.
+if [ "$#" -eq 0 ]; then
+  echo "examples/cities.bx"
+  out=$(cd examples && DATABASE_URL="postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable" binx run cities.bx)
+  echo "$out" | sed 's/^/  /'
+  echo "$out" | tail -1 | grep -qx "done"
+fi

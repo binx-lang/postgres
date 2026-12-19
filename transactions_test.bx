@@ -1,0 +1,224 @@
+# Transactions, savepoints, and how server errors become failure kinds.
+# Run with ./test.sh (a real PostgreSQL in Docker).
+
+import env
+import postgres
+
+fn url() -> String {
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+}
+
+fn db() -> postgres.Conn! {
+  postgres.connect(url())
+}
+
+fn count(c: postgres.Conn, table: String) -> Int! {
+  c.one("select count(*) as n from {table}", []).int("n") ?? -1
+}
+
+# The kind of a failure, as a word.
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn kind_of(r: Int!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn outcome(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+
+# ------------------------------------------------------------ by hand
+
+fn test_begin_commit_and_rollback() -> ! {
+  let c = db()
+  c.run("drop table if exists tx_a; create table tx_a (n int)")
+  assert_eq(c.status(), "idle")
+
+  c.begin()
+  assert_eq(c.status(), "transaction")
+  c.exec("insert into tx_a values (1)", [])
+  c.rollback()
+  assert_eq(count(c, "tx_a"), 0)
+
+  c.begin()
+  c.exec("insert into tx_a values (1)", [])
+  c.commit()
+  assert_eq(count(c, "tx_a"), 1)
+
+  # A failed statement leaves the transaction failed: only rollback works.
+  c.begin()
+  assert_eq(kind_of(c.run("select 1/0")), "Invalid")
+  assert_eq(c.status(), "failed")
+  c.rollback()
+  assert_eq(c.status(), "idle")
+
+  c.run("drop table tx_a")
+  c.close()
+
+  # A closed connection says so.
+  assert_eq(outcome(c.begin()), "Unavailable: postgres: the connection is closed")
+  match c.status() {
+    ok(s) -> panic("status of a closed connection: {s}")
+    err(e) -> assert_eq(e.fields["broken"] ?? "", "yes")
+  }
+}
+
+fn test_savepoints() -> ! {
+  let c = db()
+  c.run("drop table if exists tx_b; create table tx_b (n int)")
+
+  c.begin()
+  c.exec("insert into tx_b values (1)", [])
+
+  # A name with a quote is still one name.
+  c.savepoint("before \"two\"")
+  c.exec("insert into tx_b values (2)", [])
+  c.rollback_to("before \"two\"")
+
+  c.savepoint("three")
+  c.exec("insert into tx_b values (3)", [])
+  c.release_savepoint("three")
+  c.commit()
+
+  let rows = c.query("select n from tx_b order by n", [])
+  assert_eq(rows.len(), 2)
+  assert_eq(rows[1].int("n") ?? 0, 3)
+
+  c.run("drop table tx_b")
+  c.close()
+}
+
+
+# ------------------------------------------------------------ transaction(...)
+
+fn move_money(c: postgres.Conn, cents: Int) -> ! {
+  c.transaction(fn(tx) -> ! {
+    tx.exec("update accounts set cents = cents - $1 where id = 1", ["{cents}"])
+    tx.exec("update accounts set cents = cents + $1 where id = 2", ["{cents}"])
+  })
+}
+
+fn balances(c: postgres.Conn) -> String! {
+  let rows = c.query("select cents from accounts order by id", [])
+  "{rows[0].int("cents") ?? 0} {rows[1].int("cents") ?? 0}"
+}
+
+fn test_a_transaction_commits_or_rolls_back_as_a_whole() -> ! {
+  let c = db()
+  c.run("drop table if exists accounts; create table accounts (id int primary key, cents int check (cents >= 0))")
+  c.exec("insert into accounts values (1, 1000), (2, 0)", [])
+
+  move_money(c, 300)
+  assert_eq(balances(c), "700 300")
+
+  # Overdrawn: the check fails on the first update, everything is undone,
+  # and the failure keeps its kind (a value the column refuses).
+  assert_eq(outcome(move_money(c, 5000)).starts_with("Invalid: postgres: new row for relation \"accounts\" violates check constraint"), true)
+  assert_eq(balances(c), "700 300")
+  assert_eq(c.status(), "idle")
+
+  # At an isolation level.
+  c.transaction_with("serializable", fn(tx) -> ! {
+    tx.exec("update accounts set cents = 0 where id = 2", [])
+  })
+  assert_eq(balances(c), "700 0")
+
+  assert_eq(outcome(c.transaction_with("sloppy", fn(tx) -> ! { tx.run("select 1") })), "Invalid: postgres: the isolation level is \"read committed\", \"repeatable read\" or \"serializable\", not \"sloppy\"")
+
+  c.run("drop table accounts")
+  c.close()
+}
+
+
+# ------------------------------------------------------------ server errors
+
+fn raised(c: postgres.Conn, code: String) -> String {
+  match c.run("do $$ begin raise exception 'nope' using errcode = '{code}'; end $$") {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn test_server_errors_have_the_right_kind() -> ! {
+  let c = db()
+
+  assert_eq(raised(c, "23505"), "Conflict")
+  assert_eq(raised(c, "23503"), "Conflict")
+  assert_eq(raised(c, "40001"), "Conflict")
+  assert_eq(raised(c, "40P01"), "Conflict")
+  assert_eq(raised(c, "22012"), "Invalid")
+  assert_eq(raised(c, "23502"), "Invalid")
+  assert_eq(raised(c, "28000"), "Unauthorized")
+  assert_eq(raised(c, "42501"), "Forbidden")
+  assert_eq(raised(c, "08006"), "Unavailable")
+  assert_eq(raised(c, "53300"), "Unavailable")
+  assert_eq(raised(c, "57014"), "Unavailable")
+  assert_eq(raised(c, "42601"), "Failed")
+
+  c.close()
+}
+
+fn test_server_errors_name_what_they_are_about() -> ! {
+  let c = db()
+  c.run("drop table if exists tx_people; create table tx_people (email text unique, name text not null)")
+  c.exec("insert into tx_people values ($1, $2)", ["ana@example.com", "Ana"])
+
+  match c.exec("insert into tx_people values ($1, $2)", ["ana@example.com", "Ana"]) {
+    ok(_) -> panic("a duplicate went in")
+    err(e) -> {
+      assert_eq(kind(e), "Conflict")
+      assert_eq(e.fields["code"] ?? "", "23505")
+      assert_eq(e.fields["constraint"] ?? "", "tx_people_email_key")
+      assert_eq(e.fields["table"] ?? "", "tx_people")
+      assert_eq(e.fields["schema"] ?? "", "public")
+    }
+  }
+
+  match c.exec("insert into tx_people values ($1, $2)", ["rui@example.com", none]) {
+    ok(_) -> panic("a null name went in")
+    err(e) -> {
+      assert_eq(kind(e), "Invalid")
+      assert_eq(e.fields["column"] ?? "", "name")
+    }
+  }
+
+  c.run("drop table tx_people")
+  c.close()
+}
+
+
+# ------------------------------------------------------------ one, version
+
+fn test_one_row() -> ! {
+  let c = db()
+  assert_eq(c.one("select 'Montreal' as city", []).string("city") ?? "", "Montreal")
+
+  match c.one("select 1 where false", []) {
+    ok(_) -> panic("found a row in nothing")
+    err(e) -> assert_eq("{kind(e)}: {e.message}", "NotFound: postgres: the query gave no row")
+  }
+  match c.one("select generate_series(1, 2)", []) {
+    ok(_) -> panic("two rows were one")
+    err(e) -> assert_eq("{kind(e)}: {e.message}", "Conflict: postgres: the query gave 2 rows, and one was expected")
+  }
+
+  assert_eq(c.server_version().starts_with("{env.get("PG_VERSION") ?? "17"}."), true)
+  c.close()
+}

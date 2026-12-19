@@ -104,9 +104,12 @@ fn test_addresses() {
   assert_eq(connected("postgres://a@localhost:x/shop"), "postgres: the port in the address must be a number from 1 to 65535")
   assert_eq(connected("postgres://a@[::1]:0/shop"), "postgres: the port in the address must be a number from 1 to 65535")
   assert_eq(connected("postgres://a@localhost/shop?sslmode=maybe"), "postgres: sslmode must be disable, prefer or require, not \"maybe\"")
-  assert_eq(connected("postgres://a@localhost/shop?timeout=5"), "postgres: unknown setting \"timeout\" in the address (known: sslmode, sslrootcert)")
+  assert_eq(connected("postgres://a@localhost/shop?retries=5"), "postgres: unknown setting \"retries\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name)")
+  assert_eq(connected("postgres://a@localhost/shop?timeout=soon"), "postgres: timeout must be a whole number, not \"soon\"")
+  assert_eq(connected("postgres://a@localhost/shop?connect_timeout=-1"), "postgres: connect_timeout must be a whole number, not \"-1\"")
   assert_eq(connected("postgres://a@localhost/shop?sslmode"), "postgres: sslmode must be disable, prefer or require, not \"\"")
   # Defaults: localhost, port 5432, the database named after the user.
+  assert_eq(connected("postgres://a@nowhere.invalid/shop").contains("nowhere.invalid:5432"), true)
   assert_eq(connected("postgres://trust_user@:1?sslmode=disable"), "postgres: could not connect to localhost:1: connection refused (nothing is listening on that port)")
   assert_eq(connected("postgres://trust_user:@127.0.0.1:55432?sslmode=disable"), "postgres: database \"trust_user\" does not exist [3D000]")
   # Escapes that aren't %XX stay as they are.

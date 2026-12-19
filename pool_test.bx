@@ -1,0 +1,289 @@
+# The connection pool. Run with ./test.sh (a real PostgreSQL in Docker).
+
+import net
+import env
+import postgres
+import process
+import time
+
+fn url() -> String {
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+}
+
+fn message(r: Int!) -> String {
+  match r {
+    ok(n) -> "ok: {n}"
+    err(e) -> e.message
+  }
+}
+
+fn rows_message(r: List[postgres.Row]!) -> String {
+  match r {
+    ok(rows) -> "ok: {rows.len()} rows"
+    err(e) -> e.message
+  }
+}
+
+# How many sessions the server has for this application name.
+fn sessions(c: postgres.Conn, app: String) -> Int! {
+  c.one("select count(*) as n from pg_stat_activity where application_name = $1", [app]).int("n") ?? -1
+}
+
+fn worker(db: postgres.Conn, i: Int, done: Channel[Int]) {
+  match db.one("select $1::int * 10 as n, pg_sleep(0.05)", ["{i}"]) {
+    ok(row) -> done.send(row.int("n") ?? -1)
+    err(e) -> panic(e.message)
+  }
+}
+
+
+# ------------------------------------------------------------ sharing
+
+fn test_many_processes_share_a_few_connections() -> ! {
+  let db = postgres.pool(url() + "&application_name=shared", 3)
+  let watch = postgres.connect(url())
+
+  let done: Channel[Int] = channel()
+  for i in 0..20 {
+    spawn worker(db, i, done)
+  }
+
+  var sum = 0
+  for _ in 0..20 {
+    sum += done.receive() ?? 0
+  }
+  assert_eq(sum, 1900)
+
+  # Never more than 3 at once.
+  assert_eq(sessions(watch, "shared"), 3)
+
+  # Everything else works on a pool too.
+  assert_eq(db.status(), "idle")
+  assert_eq(db.server_version().starts_with("{env.get("PG_VERSION") ?? "17"}."), true)
+  db.run("drop table if exists pooled; create table pooled (n int)")
+  assert_eq(db.exec("insert into pooled values ($1)", ["1"]), 1)
+  assert_eq(db.copy_in("copy pooled from stdin", ["2\n", "3\n"]), 2)
+  assert_eq(db.copy_out("copy (select n from pooled order by n) to stdout"), "1\n2\n3\n")
+
+  db.transaction(fn(tx) -> ! {
+    tx.exec("insert into pooled values (4)", [])
+  })
+  assert_eq(db.query("select n from pooled", []).len(), 4)
+
+  db.run("drop table pooled")
+  db.close()
+
+  # Closing the pool closes its connections.
+  time.sleep(200)
+  assert_eq(sessions(watch, "shared"), 0)
+  watch.close()
+}
+
+fn test_failures_on_a_pool() -> ! {
+  let db = postgres.pool(url(), 2)
+
+  assert_eq(rows_message(db.query("selec 1", [])), "postgres: syntax error at or near \"selec\" (at character 1 of the SQL) [42601]")
+  assert_eq(message(db.run("select 1/0")), "postgres: division by zero [22012]")
+  assert_eq(message(db.copy_in("copy nowhere from stdin", [])), "postgres: relation \"nowhere\" does not exist [42P01]")
+  match db.copy_out("copy nowhere to stdout") {
+    ok(_) -> panic("copied nothing")
+    err(e) -> assert_eq(e.message, "postgres: relation \"nowhere\" does not exist [42P01]")
+  }
+  match db.transaction(fn(tx) -> ! { tx.run("select 1/0") }) {
+    ok -> panic("a failing transaction succeeded")
+    err(e) -> assert_eq(e.message, "postgres: division by zero [22012]")
+  }
+
+  # What only works on one connection says so.
+  match db.prepare("select 1") {
+    ok(_) -> panic("prepared on a pool")
+    err(e) -> assert_eq(e.message, "postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
+  }
+  match db.cancel() {
+    ok -> panic("cancelled a pool")
+    err(e) -> assert_eq(e.message, "postgres: a pool runs statements on many connections: cancel one taken with db.acquire()")
+  }
+
+  # After every failure, the pool still works.
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+  db.close()
+}
+
+fn test_pool_mistakes() -> ! {
+  match postgres.pool(url(), 0) {
+    ok(_) -> panic("a pool of nothing")
+    err(e) -> assert_eq(e.message, "postgres: a pool needs at least 1 connection, got 0")
+  }
+  match postgres.pool("postgres://nobody@127.0.0.1:1/shop", 2) {
+    ok(_) -> panic("a pool of nowhere")
+    err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
+  }
+
+  let c = postgres.connect(url())
+  match c.acquire() {
+    ok(_) -> panic("acquired from a plain connection")
+    err(e) -> assert_eq(e.message, "postgres: acquire takes a connection from a pool (postgres.pool)")
+  }
+  c.close()
+}
+
+
+# ------------------------------------------------------------ borrowing by hand
+
+fn test_acquire_and_give_back() -> ! {
+  let db = postgres.pool(url() + "&application_name=borrowed", 1)
+
+  # A prepared statement on a connection of its own.
+  let mine = db.acquire()
+  let s = mine.prepare("select $1::text as city")
+  assert_eq(s.fetch(["Sherbrooke"])[0].string("city") ?? "", "Sherbrooke")
+  s.release()
+
+  # Given back inside a transaction: rolled back first.
+  mine.begin()
+  mine.run("create temporary table half_done (n int)")
+  mine.close()
+
+  let next = db.acquire()
+  assert_eq(next.status(), "idle")
+  assert_eq(rows_message(next.query("select * from half_done", [])), "postgres: relation \"half_done\" does not exist (at character 15 of the SQL) [42P01]")
+
+  # Given back in a failed transaction: rolled back too.
+  next.begin()
+  let _ = next.run("select 1/0") catch e { 0 }
+  next.close()
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+
+  db.close()
+}
+
+fn test_a_broken_connection_is_replaced() -> ! {
+  let db = postgres.pool(url() + "&application_name=fragile", 1)
+  let admin = postgres.connect(url())
+
+  # Its session ends on the server while it's lent out.
+  let lent = db.acquire()
+  admin.exec("select pg_terminate_backend($1)", ["{lent.pid}"])
+  time.sleep(100)
+  lent.close()
+
+  # The pool closed it, and opens a new one.
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+  db.close()
+  admin.close()
+}
+
+fn slow_query(db: postgres.Conn, out: Channel[String]) {
+  out.send(rows_message(db.query("select pg_sleep(5)", [])))
+}
+
+fn test_a_connection_lost_during_a_call_is_replaced() -> ! {
+  let db = postgres.pool(url() + "&application_name=victim", 1)
+  let admin = postgres.connect(url())
+
+  let out: Channel[String] = channel()
+  spawn slow_query(db, out)
+  time.sleep(300)
+  admin.exec("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'victim'", [])
+
+  let said = out.receive_within(5000) ?? "still running"
+  assert(said.starts_with("postgres: terminating connection due to administrator command") or said == "postgres: the server closed the connection", said)
+
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+  db.close()
+  admin.close()
+}
+
+
+# ------------------------------------------------------------ processes that end
+
+fn take_and_crash(db: postgres.Conn) {
+  let c = db.acquire() catch e { panic(e.message) }
+  let _ = c.query("select 1", [])
+  panic("crashing with a borrowed connection")
+}
+
+fn test_a_crashed_borrower_doesnt_lose_the_connection() -> ! {
+  let db = postgres.pool(url(), 1)
+
+  let p = spawn take_and_crash(db)
+  let _ = p.wait()
+
+  # The only connection was closed and replaced: the pool still serves.
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+  db.close()
+}
+
+fn wait_in_line(db: postgres.Conn, out: Channel[String]) {
+  out.send(rows_message(db.query("select 1", [])))
+}
+
+fn test_waiting_for_a_connection() -> ! {
+  let db = postgres.pool(url(), 1)
+  let held = db.acquire()
+
+  # One waits and is stopped while waiting; another waits its turn.
+  let gone = spawn wait_in_line(db, channel())
+  time.sleep(100)
+  gone.stop()
+  let _ = gone.wait()
+
+  let out: Channel[String] = channel()
+  spawn wait_in_line(db, out)
+  time.sleep(100)
+  assert_eq(out.receive_within(0) ?? "waiting", "waiting")
+
+  held.close()
+  assert_eq(out.receive_within(5000) ?? "still waiting", "ok: 1 rows")
+  db.close()
+}
+
+fn test_closing_a_pool_while_processes_wait() -> ! {
+  let db = postgres.pool(url(), 1)
+  let held = db.acquire()
+
+  let out: Channel[String] = channel()
+  spawn wait_in_line(db, out)
+  time.sleep(100)
+
+  db.close()
+  assert_eq(out.receive_within(5000) ?? "still waiting", "postgres: the pool is closed")
+
+  # Late callers are told too, and the lent connection closes on return.
+  assert_eq(rows_message(db.query("select 1", [])), "postgres: the pool is closed")
+  held.close()
+}
+
+
+# ------------------------------------------------------------ a server that stops accepting
+
+# Accepts one connection, logs it in, answers one Sync, and stops.
+fn one_shot(l: net.Listener) {
+  match l.accept() {
+    none -> {}
+    some(c) -> {
+      let _ = c.read_bytes()
+      c.write_bytes(postgres.message(82, postgres.int32(0)) + postgres.message(90, "I".to_bytes()))
+      let _ = c.read_bytes()
+      c.write_bytes(postgres.message(90, "I".to_bytes()))
+      time.sleep(500)
+      c.close()
+    }
+  }
+}
+
+fn test_a_pool_that_cant_open_more() -> ! {
+  let l = net.listen(55551) ?? panic("port 55551 is taken")
+  spawn one_shot(l)
+  let db = postgres.pool("postgres://ana@127.0.0.1:55551/shop?sslmode=disable", 2)
+  time.sleep(100)
+  l.close_listener()
+
+  let first = db.acquire()
+  match db.acquire() {
+    ok(_) -> panic("opened a second connection to a closed port")
+    err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:55551: connection refused (nothing is listening on that port)")
+  }
+  first.close()
+  db.close()
+}
