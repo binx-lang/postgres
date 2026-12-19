@@ -67,7 +67,7 @@ fn test_cancel_from_another_process() -> ! {
 
 fn test_cancel_mistakes() {
   // Nothing listens on port 1.
-  match postgres.send_cancel(postgres.Key("127.0.0.1", 1, 1, 1)) {
+  match postgres.Key("127.0.0.1", 1, 1, 1).send_cancel() {
     ok -> panic("cancelled on nothing")
     err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
   }

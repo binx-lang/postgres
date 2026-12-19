@@ -52,6 +52,243 @@ enum Link {
   Plain(c: net.Conn)
   Secure(c: tls.Conn)
   Pooled(box: Channel[Ask])
+
+  // The startup message, then the login, until the server is ready.
+  fn startup(self, cfg: Config) -> Conn! {
+    var params = cstr("user") + cstr(cfg.user) + cstr("database") + cstr(cfg.database)
+    params = params + cstr("client_encoding") + cstr("UTF8")
+    params = params + cstr("application_name") + cstr(cfg.application)
+
+    // Times always come back in UTC, so reading them never depends on the
+    // server's settings.
+    params = params + cstr("TimeZone") + cstr("UTC")
+
+    if cfg.statement_timeout > 0 {
+      params = params + cstr("statement_timeout") + cstr("{cfg.statement_timeout}")
+    }
+
+    // Protocol 3.0 (196608), then the settings, ended by an empty name.
+    // Every PostgreSQL since 7.4 (2003) speaks 3.0, and newer ones keep it.
+    let body = int32(196608) + params + zero()
+
+    // A failed send shows up as a closed connection when the answer is read.
+    self.send(int32(body.len() + 4) + body) catch unsent {}
+
+    let deadline = after(cfg.connect_timeout)
+    var rest = empty()
+    var first = ""
+    var auth = ""
+    var salted = empty()
+
+    while true {
+      let batch = self.receive(rest, [82, 69], deadline, none) catch e {
+        self.shut()
+        return e
+      }
+      rest = batch.rest
+      let m = batch.msgs[batch.msgs.len() - 1]
+
+      if m.kind == 69 {
+        self.shut()
+        raise(m.body)
+      }
+
+      let code = m.body.int32_be(0)
+
+      // 0: logged in. Wait until the server is ready, keeping what it says
+      // on the way: its version (ParameterStatus, "S") and the key for
+      // cancel requests (BackendKeyData, "K").
+      if code == 0 {
+        let ready = self.receive(rest, [90, 69], deadline, none) catch e {
+          self.shut()
+          return e
+        }
+
+        var pid = 0
+        var key = 0
+        var version = ""
+
+        for r in ready.msgs {
+          if r.kind == 69 {
+            self.shut()
+            raise(r.body)
+          }
+          if r.kind == 75 {
+            pid = r.body.int32_be(0)
+            key = r.body.int32_be(4)
+          }
+          if r.kind == 83 and cstring(r.body, 0) == "server_version" {
+            version = cstring(r.body, 15)
+          }
+        }
+
+        return Conn(self, cfg, pid, key, version, -1, none, none)
+      }
+
+      // Every other code asks for the password, in one form or another.
+      if code == 3 or code == 5 or code == 10 {
+        if cfg.password == "" {
+          self.shut()
+          return Unauthorized("postgres: the server asks {cfg.user}'s password, and the address has none (postgres://user:password@...)")
+        }
+      }
+
+      var reply = empty()
+
+      if code == 3 {
+        // Clear text, for servers set up that way (inside TLS, hopefully).
+        reply = cstr(cfg.password)
+
+      } else if code == 5 {
+        // MD5: an old method, kept for old servers.
+        let inner = crypto.md5((cfg.password + cfg.user).to_bytes()).hex()
+        reply = cstr("md5" + crypto.md5(inner.to_bytes() + m.body.slice(4, 8)).hex())
+
+      } else if code == 10 {
+        // SCRAM-SHA-256 (RFC 5802, 7677): the password itself never travels.
+        let offered = mechanisms(m.body)
+        if not has_text(offered, "SCRAM-SHA-256") {
+          self.shut()
+          return Unauthorized("postgres: the server offers no login method BinX knows ({offered.join(", ")})")
+        }
+
+        first = "n=,r={base64.encode(crypto.random_bytes(18))}"
+        let msg = "n,,{first}"
+        reply = cstr("SCRAM-SHA-256") + int32(msg.len()) + msg.to_bytes()
+
+      } else if code == 11 {
+        // The server's challenge: its nonce (ours, extended), the salt, and
+        // how many rounds to hash the password.
+        let server_first = m.body.slice(4, m.body.len()).to_string() ?? ""
+        let nonce = attribute(server_first, "r")
+        let salt = base64.decode(attribute(server_first, "s"))
+        let rounds = attribute(server_first, "i").to_int() ?? 0
+
+        let ours = attribute(first, "r")
+        if not nonce.starts_with(ours) or nonce.len() <= ours.len() or rounds < 1 {
+          self.shut()
+          return Unauthorized("postgres: the server's SCRAM answer is not valid")
+        }
+
+        salted = crypto.pbkdf2_sha256(cfg.password.to_bytes(), salt ?? empty(), rounds, 32)
+        let client_key = crypto.hmac_sha256(salted, "Client Key".to_bytes())
+        let stored = crypto.sha256(client_key)
+
+        let without_proof = "c=biws,r={nonce}"
+        auth = "{first},{server_first},{without_proof}"
+        let signature = crypto.hmac_sha256(stored, auth.to_bytes())
+
+        reply = "{without_proof},p={base64.encode(xor(client_key, signature))}".to_bytes()
+
+      } else if code == 12 {
+        // The server proves it knows the password too: an impostor can't.
+        let server_final = m.body.slice(4, m.body.len()).to_string() ?? ""
+        let server_key = crypto.hmac_sha256(salted, "Server Key".to_bytes())
+        let expected = crypto.hmac_sha256(server_key, auth.to_bytes())
+
+        if not crypto.equal(base64.decode(attribute(server_final, "v")) ?? empty(), expected) {
+          self.shut()
+          return Unauthorized("postgres: the server couldn't prove it knows the password: it may not be the real server")
+        }
+        continue
+
+      } else {
+        self.shut()
+        return Unauthorized("postgres: the server asks for a login method BinX doesn't support (code {code}): use scram-sha-256, md5 or password in pg_hba.conf")
+      }
+
+      self.send(message(112, reply)) catch unsent {}
+    }
+  }
+
+  // Sends `data`, or fails: the connection is closed, and can't be used.
+  fn send(self, data: Bytes) -> ! {
+    var sent = false
+
+    match self {
+      Plain(c) -> sent = c.write_bytes(data)
+      Secure(c) -> sent = c.write_bytes(data)
+      Pooled(_) -> {}
+    }
+
+    if not sent {
+      return Unavailable("postgres: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  // Closes the socket (only the one owner of a connection does).
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Pooled(_) -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection,
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none) passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+
+    match self {
+      Plain(c) -> got = if deadline == 0 { c.read_bytes() } else { c.read_bytes_within(deadline - time.now_ms())? }
+      Secure(c) -> got = if deadline == 0 { c.read_bytes() } else { c.read_bytes_within(deadline - time.now_ms())? }
+      Pooled(_) -> {}
+    }
+
+    got
+  }
+
+  fn receive(self, rest: Bytes, stop: List[Int], deadline: Int, key: Key?) -> Batch! {
+    var msgs: List[Msg] = []
+    var buf = rest
+    var limit = deadline
+    var cancelled = false
+
+    while true {
+      let got = split(buf, stop)
+      buf = got.rest
+
+      for m in got.msgs {
+        msgs.push(m)
+      }
+
+      if got.done or (has(stop, 0) and msgs.len() > 0) {
+        if cancelled {
+          return Unavailable("postgres: no answer in time: the statement was cancelled", {"timeout": "yes"})
+        }
+        return Batch(msgs, buf, got.done)
+      }
+
+      let chunk = self.recv(limit) catch late {
+        var again = false
+
+        match key {
+          some(k) -> {
+            if not cancelled {
+              // Out of time: ask the server to cancel the statement, and
+              // read its answer, so the connection stays in step.
+              cancelled = true
+              again = true
+              k.send_cancel() catch unsent {}
+              limit = time.now_ms() + 2000
+            }
+          }
+          none -> {}
+        }
+
+        if again {
+          continue
+        }
+        return Unavailable("postgres: no answer in time: close this connection", {"timeout": "yes", "broken": "yes"})
+      }
+
+      match chunk {
+        none -> return Unavailable("postgres: the server closed the connection", {"broken": "yes"})
+        some(c) -> buf = buf + c
+      }
+    }
+  }
 }
 
 // An open connection to a database.
@@ -72,6 +309,649 @@ type Conn {
 
   // Who hears about each statement (see `traced`): none for nobody.
   tracer: Tracer?
+
+  // The server's version, as it says it: "17.2", "16.6 (Debian 16.6-1)".
+  fn server_version(self) -> String {
+    self.version
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it, the statement is cancelled on
+  // the server and the call fails with Unavailable.
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = if ms > 0 { ms } else { 0 }
+    c
+  }
+
+  // Closes the connection, telling the server. Closing a pool closes every
+  // connection it holds; closing a connection borrowed from a pool gives it
+  // back instead (see `acquire`).
+  fn close(self) {
+    match self.home {
+      some(box) -> {
+        self.give_back(box)
+        return
+      }
+      none -> {}
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(Shut)
+      _ -> {
+        // Terminate (X), so the server doesn't log a lost connection.
+        self.link.send(message(88, empty())) catch gone {}
+        self.link.shut()
+      }
+    }
+  }
+
+  // Runs one statement with its values ($1, $2, ...; none is NULL) and gives
+  // its rows.
+  fn query(self, sql: String, params: List[String?]) -> List[Row]! {
+    self.execute(sql, params)?.rows
+  }
+
+  // Runs one statement and gives its only row: NotFound when it gives none,
+  // Conflict when it gives more than one.
+  fn one(self, sql: String, params: List[String?]) -> Row! {
+    let rows = self.query(sql, params)
+
+    if rows.len() == 0 {
+      return NotFound("postgres: the query gave no row")
+    }
+    if rows.len() > 1 {
+      return Conflict("postgres: the query gave {rows.len()} rows, and one was expected")
+    }
+
+    rows[0]
+  }
+
+  // Runs one statement with its values and gives how many rows it changed
+  // (inserted, updated or deleted).
+  fn exec(self, sql: String, params: List[String?]) -> Int! {
+    self.execute(sql, params)?.affected
+  }
+
+  // Runs SQL without values: one statement or several, separated by `;`
+  // (migrations, settings). Gives how many rows the last one changed.
+  fn run(self, sql: String) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let n = c.run(sql) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return n
+      }
+      _ -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let n = self.run_now(sql) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, -1)
+    n
+  }
+
+  fn run_now(self, sql: String) -> Int! {
+    // The simple query protocol ("Q"): the only one that takes several
+    // statements at once.
+    self.link.send(message(81, cstr(sql)))
+
+    self.outcome([], [])?.affected
+  }
+
+  fn execute(self, sql: String, params: List[String?]) -> Outcome! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let out = c.execute(sql, params) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return out
+      }
+      _ -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let out = self.execute_now(sql, params) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, out.rows.len())
+    out
+  }
+
+  fn execute_now(self, sql: String, params: List[String?]) -> Outcome! {
+    // The extended protocol, in one trip: Parse the SQL, Bind the values,
+    // Describe the columns, Execute, then Sync to end it.
+    let parse = message(80, cstr("") + cstr(sql) + int16(0))
+    let bind = message(66, cstr("") + cstr("") + values_of(params)? + int16(0))
+    let describe = message(68, octets([80]) + cstr(""))
+    let start = message(69, cstr("") + int32(0))
+
+    self.link.send(parse + bind + describe + start + sync())
+
+    self.outcome([], [])
+  }
+
+  // Reads the server's answer up to "ready for the next query" (Z). `types`
+  // and `formats` describe the columns when they're known in advance (a
+  // prepared statement); otherwise a RowDescription (T) says.
+  fn outcome(self, types: List[Int], formats: List[Int]) -> Outcome! {
+    let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
+
+    var names: List[String] = []
+    var index: Map[String, Int] = {}
+    var kinds = types
+    var forms = formats
+    var rows: List[Row] = []
+    var affected = 0
+    var problem = empty()
+
+    // Messages BinX doesn't use (notices, settings changing, notifications
+    // meant for a listener) are passed over: a newer server may send new
+    // ones, and they never change the answer.
+    for m in batch.msgs {
+      if m.kind == 69 and problem.len() == 0 {
+        // The first error is the one that matters.
+        problem = m.body
+
+      } else if m.kind == 84 {
+        // RowDescription: the columns' names, types and formats.
+        let cols = describe_columns(m.body)
+        names = cols.names
+        kinds = cols.types
+        forms = cols.formats
+        index = {}
+        for i in 0..names.len() {
+          index[names[i]] = i
+        }
+
+      } else if m.kind == 68 {
+        rows.push(Row(names, index, kinds, forms, fields(m.body)))
+
+      } else if m.kind == 67 {
+        // CommandComplete: "INSERT 0 3", "UPDATE 2", "SELECT 10"...
+        let words = cstring(m.body, 0).split(" ")
+        affected = words[words.len() - 1].to_int() ?? 0
+      }
+    }
+
+    if problem.len() > 0 {
+      raise(problem)
+    }
+
+    Outcome(rows, affected)
+  }
+
+  // Starts a transaction: what it does is seen by others only after `commit`,
+  // and `rollback` undoes it all.
+  fn begin(self) -> ! {
+    self.run("begin")
+  }
+
+  fn commit(self) -> ! {
+    self.run("commit")
+  }
+
+  fn rollback(self) -> ! {
+    self.run("rollback")
+  }
+
+  // A point inside a transaction to roll back to, without undoing all of it.
+  fn savepoint(self, name: String) -> ! {
+    self.run("savepoint {identifier(name)}")
+  }
+
+  fn rollback_to(self, name: String) -> ! {
+    self.run("rollback to savepoint {identifier(name)}")
+  }
+
+  fn release_savepoint(self, name: String) -> ! {
+    self.run("release savepoint {identifier(name)}")
+  }
+
+  fn transaction(self, work: fn(Conn) -> !) -> ! {
+    self.transaction_with("", work)
+  }
+
+  // `transaction` at an isolation level: "read committed" (PostgreSQL's
+  // default), "repeatable read" or "serializable". Under the last two, a
+  // transaction that clashes with another fails with Conflict (SQLSTATE
+  // 40001): run it again.
+  fn transaction_with(self, isolation: String, work: fn(Conn) -> !) -> ! {
+    var start = "begin"
+
+    if isolation != "" {
+      if not has_text(["read committed", "repeatable read", "serializable"], isolation) {
+        return Invalid("postgres: the isolation level is \"read committed\", \"repeatable read\" or \"serializable\", not \"{isolation}\"")
+      }
+      start = "begin isolation level {isolation}"
+    }
+
+    // A transaction needs one connection from start to end.
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        c.transaction_with(isolation, work) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return
+      }
+      _ -> {}
+    }
+
+    self.run(start)
+
+    work(self) catch e {
+      // Undo, then fail with the same error. If even the rollback can't
+      // reach the server, the server undoes it when the connection drops.
+      self.run("rollback") catch ignored {}
+      return e
+    }
+
+    self.run("commit")
+  }
+
+  // Where the connection stands: "idle", "transaction" (inside one) or
+  // "failed" (inside one where a statement failed: only rollback works).
+  fn status(self) -> String! {
+    match self.link {
+      Pooled(_) -> return "idle"
+      _ -> {}
+    }
+
+    self.link.send(sync())
+
+    let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
+    let state = batch.msgs[batch.msgs.len() - 1].body.byte(0)
+
+    // ReadyForQuery's one byte: I(dle), T(ransaction), E(rror).
+    if state == 84 {
+      return "transaction"
+    }
+    if state == 69 {
+      return "failed"
+    }
+    "idle"
+  }
+
+  fn prepare(self, sql: String) -> Statement! {
+    match self.link {
+      Pooled(_) -> return Invalid("postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
+      _ -> {}
+    }
+
+    let name = "binx_{crypto.random_bytes(8).hex()}"
+
+    // Parse it under its name, and Describe it: what it takes and gives.
+    let parse = message(80, cstr(name) + cstr(sql) + int16(0))
+    let describe = message(68, octets([83]) + cstr(name))
+
+    self.link.send(parse + describe + sync())
+
+    let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
+
+    var params = 0
+    var cols = Columns([], [], [])
+
+    for m in batch.msgs {
+      if m.kind == 69 {
+        raise(m.body)
+      }
+
+      // ParameterDescription (t): how many values. RowDescription (T): what
+      // comes back (NoData, n, when nothing does).
+      if m.kind == 116 {
+        params = m.body.int16_be(0)
+      }
+      if m.kind == 84 {
+        cols = describe_columns(m.body)
+      }
+    }
+
+    var formats: List[Int] = []
+    for t in cols.types {
+      formats.push(if binary_type(t) { 1 } else { 0 })
+    }
+
+    Statement(self, name, sql, params, cols.names, cols.types, formats)
+  }
+
+  fn copy_in(self, sql: String, data: List[String]) -> Int! {
+    let pieces: Channel[String] = channel()
+
+    for d in data {
+      pieces.send(d)
+    }
+    pieces.close()
+
+    self.copy_in_from(sql, pieces)
+  }
+
+  // As `copy_in`, reading the pieces from a channel until it's closed: for
+  // data too big to hold at once (another process reads a file and sends it).
+  fn copy_in_from(self, sql: String, pieces: Channel[String]) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let n = c.copy_in_from(sql, pieces) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return n
+      }
+      _ -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let n = self.copy_in_now(sql, pieces) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, -1)
+    n
+  }
+
+  fn copy_in_now(self, sql: String, pieces: Channel[String]) -> Int! {
+    self.link.send(message(81, cstr(sql)))
+
+    // The server answers CopyInResponse (G) when it's ready for the data, or
+    // an error and ReadyForQuery (Z) when the SQL is wrong.
+    let start = self.link.receive(empty(), [71, 90], after(self.cfg.timeout), self.key_of())
+    let last = start.msgs[start.msgs.len() - 1]
+
+    if last.kind == 90 {
+      for m in start.msgs {
+        if m.kind == 69 {
+          raise(m.body)
+        }
+      }
+      return Invalid("postgres: copy_in needs a COPY ... FROM STDIN statement")
+    }
+
+    // CopyData (d) for each piece, sent in batches of about 64 KB.
+    var batch = empty()
+
+    for piece in pieces {
+      batch = batch + message(100, piece.to_bytes())
+
+      if batch.len() >= 65536 {
+        self.link.send(batch)
+        batch = empty()
+      }
+    }
+
+    // CopyDone (c), then the result.
+    self.link.send(batch + message(99, empty()))
+
+    self.outcome([], [])?.affected
+  }
+
+  // COPY ... TO STDOUT: gives everything the COPY writes, as one String.
+  fn copy_out(self, sql: String) -> String! {
+    let pieces: Channel[String] = channel()
+    self.copy_out_to(sql, pieces)
+    pieces.close()
+
+    var parts: List[String] = []
+    for p in pieces {
+      parts.push(p)
+    }
+
+    parts.join("")
+  }
+
+  // As `copy_out`, sending each piece (usually one row) to `pieces` as it
+  // arrives, for results too big to hold at once. Gives how many rows.
+  fn copy_out_to(self, sql: String, pieces: Channel[String]) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let n = c.copy_out_to(sql, pieces) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return n
+      }
+      _ -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let n = self.copy_out_now(sql, pieces) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, n)
+    n
+  }
+
+  fn copy_out_now(self, sql: String, pieces: Channel[String]) -> Int! {
+    self.link.send(message(81, cstr(sql)))
+
+    let deadline = after(self.cfg.timeout)
+    var rest = empty()
+    var problem = empty()
+    var rows = 0
+    var copying = false
+
+    // What has arrived, a little at a time, so a huge COPY never sits in
+    // memory: each CopyData (d) goes straight to the channel.
+    while true {
+      let batch = self.link.receive(rest, [0, 90], deadline, self.key_of())
+      rest = batch.rest
+
+      for m in batch.msgs {
+        if m.kind == 72 {
+          // CopyOutResponse: the data follows.
+          copying = true
+
+        } else if m.kind == 100 {
+          pieces.send(m.body.to_string() ?? "")
+
+        } else if m.kind == 67 {
+          // CommandComplete: "COPY 3".
+          let words = cstring(m.body, 0).split(" ")
+          rows = words[words.len() - 1].to_int() ?? 0
+
+        } else if m.kind == 69 and problem.len() == 0 {
+          problem = m.body
+        }
+      }
+
+      // ReadyForQuery (Z): the end.
+      if batch.done {
+        if problem.len() > 0 {
+          raise(problem)
+        }
+        if not copying {
+          return Invalid("postgres: copy_out needs a COPY ... TO STDOUT statement")
+        }
+        return rows
+      }
+    }
+  }
+
+  // Sends a notification on `channel` to every connection listening there.
+  // It's delivered when the transaction it's in commits (at once outside one).
+  fn notify(self, channel: String, payload: String) -> ! {
+    self.exec("select pg_notify($1, $2)", [channel, payload])
+  }
+
+  // The listening process: waits on the connection and passes each
+  // NotificationResponse (A) on, looking twice a second whether it should
+  // stop.
+  fn deliver(self, notes: Channel[Notification], quit: Channel[Int]) {
+    var buf = empty()
+
+    while true {
+      // Asked to stop?
+      match quit.receive_within(0) {
+        some(_) -> {
+          self.close()
+          notes.close()
+          return
+        }
+        none -> {}
+      }
+
+      // Up to half a second for the server, then look at `quit` again.
+      let chunk = self.link.recv(after(500)) catch quiet {
+        continue
+      }
+
+      // none: the server closed the connection. Closing the channel tells
+      // whoever reads it.
+      match chunk {
+        none -> {
+          self.close()
+          notes.close()
+          return
+        }
+        some(c) -> buf = buf + c
+      }
+
+      let got = split(buf, []) catch bad {
+        self.close()
+        notes.close()
+        return
+      }
+      buf = got.rest
+
+      // NotificationResponse (A): the sender's pid, the channel, the payload.
+      for m in got.msgs {
+        if m.kind == 65 {
+          let name = cstring(m.body, 4)
+          let payload = cstring(m.body, 4 + name.len() + 1)
+          notes.send(Notification(name, payload, m.body.int32_be(0)))
+        }
+      }
+    }
+  }
+
+  // Asks the server to stop the statement this connection is running, from
+  // any process: that statement fails with Unavailable (SQLSTATE 57014), and
+  // the connection stays usable. Does nothing if none is running.
+  fn cancel(self) -> ! {
+    match self.key_of() {
+      some(k) -> k.send_cancel()
+      none -> Invalid("postgres: a pool runs statements on many connections: cancel one taken with db.acquire()")
+    }
+  }
+
+  fn key_of(self) -> Key? {
+    match self.link {
+      Pooled(_) -> none
+      _ -> Key(self.cfg.host, self.cfg.port, self.pid, self.key)
+    }
+  }
+
+  // A copy of the connection (or pool) whose statements are reported to
+  // `start` and `end`.
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  // Tells the tracer a statement starts; gives its token ("" without one).
+  fn trace_start(self, sql: String) -> String {
+    match self.tracer {
+      none -> ""
+      some(t) -> {
+        let start = t.start
+        start([
+          "db.system.name", "postgresql",
+          "db.namespace", self.cfg.database,
+          "db.operation.name", operation_of(sql),
+          "db.query.text", sql,
+          "server.address", self.cfg.host,
+          "server.port", "{self.cfg.port}",
+        ])
+      }
+    }
+  }
+
+  // The statement ended well: with `rows` rows, or -1 for a statement that
+  // gives none.
+  fn trace_done(self, token: String, rows: Int) {
+    match self.tracer {
+      none -> {}
+      some(t) -> {
+        let end = t.end
+        end(token, if rows >= 0 { ["db.response.returned_rows", "{rows}"] } else { [] })
+      }
+    }
+  }
+
+  fn trace_failed(self, token: String, e: Error) {
+    match self.tracer {
+      none -> {}
+      some(t) -> {
+        let end = t.end
+        match e.fields["code"] {
+          // The server's message alone: its detail can quote the row's
+          // values, which must stay out of traces.
+          some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", "postgres: {e.fields["message"] ?? "error"} [{code}]"])
+          none -> end(token, ["error.type", kind_text(e.kind), "error.message", e.message])
+        }
+      }
+    }
+  }
+
+  // Takes a connection of the pool for yourself: for a prepared statement, a
+  // cancel, or several calls in a row on one connection. Give it back with
+  // `close()`.
+  fn acquire(self) -> Conn! {
+    match self.link {
+      Pooled(box) -> self.borrow_for(box)
+      _ -> Invalid("postgres: acquire takes a connection from a pool (postgres.pool)")
+    }
+  }
+
+  // After a failure: a connection the failure broke goes back to be
+  // closed; any other is given back as usual.
+  fn give_back_after(self, box: Channel[Ask], e: Error) {
+    match e.fields["broken"] {
+      some(_) -> box.send(Give(self.lent, false))
+      none -> self.give_back(box)
+    }
+  }
+
+  // Borrows a connection for `db`'s work: it reports to `db`'s tracer.
+  fn borrow_for(self, box: Channel[Ask]) -> Conn! {
+    var c = borrow(box)?
+    c.tracer = self.tracer
+    c
+  }
+
+  // Gives a borrowed connection back: idle again if it's healthy (after
+  // rolling back a transaction left open), closed if it's broken.
+  fn give_back(self, box: Channel[Ask]) {
+    // Without its tracer: rolling back for the pool isn't your statement.
+    let mine = Conn(self.link, self.cfg, self.pid, self.key, self.version, -1, none, none)
+
+    let state = mine.status() catch broken { "broken" }
+    var healthy = state == "idle"
+
+    if state == "transaction" or state == "failed" {
+      healthy = (mine.run("rollback") catch failed { -1 }) >= 0
+    }
+
+    box.send(Give(self.lent, healthy))
+  }
 }
 
 // One row of a result. Read its columns by name: `row.string("name")`.
@@ -86,6 +966,156 @@ type Row {
 
   // The values, exactly as they came; none is NULL.
   values: List[Bytes?]
+
+  // The column `name` as text (as psql shows it); none if it is NULL.
+  fn string(self, name: String) -> String? {
+    self.text_at(self.position(name))
+  }
+
+  // The column `name` as an Int; none if it is NULL.
+  fn int(self, name: String) -> Int? {
+    let i = self.position(name)
+
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        // Binary integers are read as they are; anything else as text.
+        if self.formats[i] == 1 {
+          let t = self.types[i]
+          if t == 20 {
+            return v.int64_be(0)
+          }
+          if t == 23 {
+            return v.int32_be(0)
+          }
+          if t == 21 {
+            return v.int16_be(0)
+          }
+        }
+
+        let s = self.text_at(i) ?? ""
+        s.to_int() ?? wrong(name, s, "an Int")
+      }
+    }
+  }
+
+  // The column `name` as a Float; none if it is NULL.
+  fn float(self, name: String) -> Float? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(v) -> v.to_float() ?? wrong_float(name, v)
+    }
+  }
+
+  // The column `name` as a Decimal (exact: for money and `numeric`); none if
+  // it is NULL.
+  fn decimal(self, name: String) -> Decimal? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(v) -> v.to_decimal() ?? wrong_decimal(name, v)
+    }
+  }
+
+  // The column `name` as a Bool; none if it is NULL.
+  fn bool(self, name: String) -> Bool? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(v) -> {
+        if v != "t" and v != "f" {
+          let _ = wrong(name, v, "a Bool")
+        }
+        v == "t"
+      }
+    }
+  }
+
+  // The column `name` (a bytea) as Bytes; none if it is NULL.
+  fn bytes(self, name: String) -> Bytes? {
+    let i = self.position(name)
+
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 1 {
+          return v
+        }
+
+        // The text form: \x, then two hex digits per byte.
+        let s = v.to_string() ?? ""
+        if not s.starts_with("\\x") or s.len() % 2 != 0 {
+          let _ = wrong(name, s, "a bytea")
+        }
+
+        var out: List[Int] = []
+        var at = 2
+        while at < s.len() {
+          out.push(hex(s.byte(at)) * 16 + hex(s.byte(at + 1)))
+          at += 2
+        }
+        octets(out)
+      }
+    }
+  }
+
+  // The column `name` (a timestamptz, timestamp or date) as a time.Time, in
+  // UTC; none if it is NULL. A timestamp without a time zone is read as UTC.
+  fn timestamp(self, name: String) -> time.Time? {
+    let i = self.position(name)
+
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 1 {
+          return moment(name, self.types[i], v)
+        }
+
+        let s = v.to_string() ?? ""
+
+        // PostgreSQL ends a timestamptz with "+00", where time.parse wants
+        // "+00:00"; a date gets its midnight.
+        var iso = if s.ends_with("+00") { s + ":00" } else { s }
+        if iso.len() == 10 {
+          iso = iso + " 00:00:00"
+        }
+
+        time.parse(iso) catch bad { wrong_time(name, s) }
+      }
+    }
+  }
+
+  // The column `name` (a one-dimensional array) as its items, as text:
+  // {a,"b c",NULL} gives ["a", "b c", none]; none if it is NULL.
+  fn list(self, name: String) -> List[String?]? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(s) -> parse_array(name, s)
+    }
+  }
+
+  // The names of the row's columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.names
+  }
+
+  fn position(self, name: String) -> Int {
+    match self.index[name] {
+      some(i) -> i
+      none -> panic("postgres: no column \"{name}\" in this row (its columns: {self.names.join(", ")})")
+    }
+  }
+
+  // Column `i` as text, whichever form it came in.
+  fn text_at(self, i: Int) -> String? {
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 0 {
+          return v.to_string() ?? ""
+        }
+        binary_text(self.types[i], v)
+      }
+    }
+  }
 }
 
 // A statement prepared once on the server, to run many times.
@@ -102,6 +1132,66 @@ type Statement {
   // Asked for each column: binary where BinX reads that type's binary
   // form, text for the rest.
   formats: List[Int]
+
+  // Runs the statement with these values, and gives its rows.
+  fn fetch(self, params: List[String?]) -> List[Row]! {
+    self.run_statement(params)?.rows
+  }
+
+  // Runs the statement with these values, and gives how many rows it changed.
+  fn apply(self, params: List[String?]) -> Int! {
+    self.run_statement(params)?.affected
+  }
+
+  fn run_statement(self, params: List[String?]) -> Outcome! {
+    let t = self.db.trace_start(self.sql)
+    let out = self.run_statement_now(params) catch e {
+      self.db.trace_failed(t, e)
+      return e
+    }
+    self.db.trace_done(t, out.rows.len())
+    out
+  }
+
+  fn run_statement_now(self, params: List[String?]) -> Outcome! {
+    if params.len() != self.params {
+      return Invalid("postgres: this statement takes {self.params} values, got {params.len()}")
+    }
+
+    // One result format per column.
+    var formats = int16(self.formats.len())
+    for f in self.formats {
+      formats = formats + int16(f)
+    }
+
+    let bind = message(66, cstr("") + cstr(self.name) + values_of(params)? + formats)
+    let start = message(69, cstr("") + int32(0))
+
+    self.db.link.send(bind + start + sync())
+
+    // No Describe: the columns are known since `prepare`.
+    let out = self.db.outcome(self.types, self.formats)
+
+    var index: Map[String, Int] = {}
+    for i in 0..self.names.len() {
+      index[self.names[i]] = i
+    }
+
+    var rows: List[Row] = []
+    for r in out.rows {
+      rows.push(Row(self.names, index, self.types, self.formats, r.values))
+    }
+
+    Outcome(rows, out.affected)
+  }
+
+  // Frees the statement on the server.
+  fn release(self) -> ! {
+    // Close (C) a Statement (S), by name.
+    self.db.link.send(message(67, octets([83]) + cstr(self.name)) + sync())
+
+    self.db.outcome([], [])
+  }
 }
 
 // A NOTIFY that arrived: on which channel, what it carries, and the server
@@ -117,6 +1207,11 @@ type Notification {
 type Listener {
   notes: Channel[Notification]
   quit: Channel[Int]
+
+  // Stops listening, and closes the connection (within half a second).
+  fn stop(self) {
+    self.quit.send(1)
+  }
 }
 
 // What `connect` understood from the address.
@@ -134,6 +1229,97 @@ type Config {
   connect_timeout: Int      // reaching the server and logging in
   statement_timeout: Int    // enforced by the server, per statement
   timeout: Int              // how long BinX waits for each answer
+
+  fn open(self) -> Conn! {
+    let tcp = self.reach()
+
+    if self.ssl == "disable" {
+      return Plain(tcp).startup(self)
+    }
+
+    // Ask for TLS first (SSLRequest). The answer is exactly one byte:
+    // anything sent with it would come from before the encryption, so it's
+    // refused, as libpq does since CVE-2021-23222.
+    let asked = tcp.write_bytes(int32(8) + int32(80877103))
+    let answer = if asked { tcp.read_bytes() ?? empty() } else { empty() }
+
+    if answer.len() != 1 {
+      tcp.close()
+      return Unavailable("postgres: the server at {self.host}:{self.port} didn't answer the TLS request as PostgreSQL does")
+    }
+
+    // "S": the server speaks TLS.
+    if answer.byte(0) == 83 {
+      let secured = if self.ca == "" {
+        tls.upgrade(tcp, self.host) catch e { return Unavailable("postgres: {e.message}") }
+      } else {
+        tls.upgrade_with(tcp, self.host, self.ca) catch e { return Unavailable("postgres: {e.message}") }
+      }
+      return Secure(secured).startup(self)
+    }
+
+    if self.ssl == "require" {
+      tcp.close()
+      return Unavailable("postgres: the server at {self.host}:{self.port} doesn't accept TLS, and sslmode=require asks for it")
+    }
+
+    Plain(tcp).startup(self)
+  }
+
+  // The TCP connection, within connect_timeout when there is one.
+  fn reach(self) -> net.Conn! {
+    if self.connect_timeout > 0 {
+      return net.connect_within(self.host, self.port, self.connect_timeout) catch e {
+        return Unavailable("postgres: {e.message}")
+      }
+    }
+
+    net.connect(self.host, self.port) catch e {
+      return Unavailable("postgres: {e.message}")
+    }
+  }
+
+  // One setting from the address.
+  fn setting(self, key: String, value: String) -> Config! {
+    var c = self
+
+    if key == "sslmode" {
+      if value == "disable" or value == "prefer" or value == "require" {
+        c.ssl = value
+      } else if value == "verify-ca" or value == "verify-full" {
+        // BinX always checks the certificate fully.
+        c.ssl = "require"
+      } else {
+        return Invalid("postgres: sslmode must be disable, prefer or require, not \"{value}\"")
+      }
+
+    } else if key == "sslrootcert" {
+      c.ca = value
+
+    } else if key == "application_name" {
+      c.application = value
+
+    } else if key == "connect_timeout" or key == "statement_timeout" or key == "timeout" {
+      let n = value.to_int() ?? -1
+      if n < 0 {
+        return Invalid("postgres: {key} must be a whole number, not \"{value}\"")
+      }
+
+      if key == "connect_timeout" {
+        // In seconds, as libpq reads it.
+        c.connect_timeout = n * 1000
+      } else if key == "statement_timeout" {
+        c.statement_timeout = n
+      } else {
+        c.timeout = n
+      }
+
+    } else {
+      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name)")
+    }
+
+    c
+  }
 }
 
 // One message from the server.
@@ -169,6 +1355,21 @@ type Key {
   port: Int
   pid: Int
   key: Int
+
+  // A CancelRequest goes on a new connection of its own: 16 bytes, the code
+  // 80877102, and the session's key.
+  fn send_cancel(self) -> ! {
+    let tcp = net.connect_within(self.host, self.port, 2000) catch e {
+      return Unavailable("postgres: {e.message}")
+    }
+
+    tcp.write_bytes(int32(16) + int32(80877102) + int32(self.pid) + int32(self.key))
+
+    // The server closes it once done: waiting for that (a second at most)
+    // means the cancel has reached it when this returns.
+    let _ = tcp.read_bytes_within(1000) catch slow { none }
+    tcp.close()
+  }
 }
 
 // ================================================================ connecting
@@ -191,204 +1392,7 @@ type Key {
     application_name   shown in pg_stat_activity (default: binx)
 */
 fn connect(url: String) -> Conn! {
-  open(parse_url(url))
-}
-
-fn open(cfg: Config) -> Conn! {
-  let tcp = reach(cfg)
-
-  if cfg.ssl == "disable" {
-    return startup(Plain(tcp), cfg)
-  }
-
-  // Ask for TLS first (SSLRequest). The answer is exactly one byte:
-  // anything sent with it would come from before the encryption, so it's
-  // refused, as libpq does since CVE-2021-23222.
-  let asked = tcp.write_bytes(int32(8) + int32(80877103))
-  let answer = if asked { tcp.read_bytes() ?? empty() } else { empty() }
-
-  if answer.len() != 1 {
-    tcp.close()
-    return Unavailable("postgres: the server at {cfg.host}:{cfg.port} didn't answer the TLS request as PostgreSQL does")
-  }
-
-  // "S": the server speaks TLS.
-  if answer.byte(0) == 83 {
-    let secured = if cfg.ca == "" {
-      tls.upgrade(tcp, cfg.host) catch e { return Unavailable("postgres: {e.message}") }
-    } else {
-      tls.upgrade_with(tcp, cfg.host, cfg.ca) catch e { return Unavailable("postgres: {e.message}") }
-    }
-    return startup(Secure(secured), cfg)
-  }
-
-  if cfg.ssl == "require" {
-    tcp.close()
-    return Unavailable("postgres: the server at {cfg.host}:{cfg.port} doesn't accept TLS, and sslmode=require asks for it")
-  }
-
-  startup(Plain(tcp), cfg)
-}
-
-// The TCP connection, within connect_timeout when there is one.
-fn reach(cfg: Config) -> net.Conn! {
-  if cfg.connect_timeout > 0 {
-    return net.connect_within(cfg.host, cfg.port, cfg.connect_timeout) catch e {
-      return Unavailable("postgres: {e.message}")
-    }
-  }
-
-  net.connect(cfg.host, cfg.port) catch e {
-    return Unavailable("postgres: {e.message}")
-  }
-}
-
-// The startup message, then the login, until the server is ready.
-fn startup(link: Link, cfg: Config) -> Conn! {
-  var params = cstr("user") + cstr(cfg.user) + cstr("database") + cstr(cfg.database)
-  params = params + cstr("client_encoding") + cstr("UTF8")
-  params = params + cstr("application_name") + cstr(cfg.application)
-
-  // Times always come back in UTC, so reading them never depends on the
-  // server's settings.
-  params = params + cstr("TimeZone") + cstr("UTC")
-
-  if cfg.statement_timeout > 0 {
-    params = params + cstr("statement_timeout") + cstr("{cfg.statement_timeout}")
-  }
-
-  // Protocol 3.0 (196608), then the settings, ended by an empty name.
-  // Every PostgreSQL since 7.4 (2003) speaks 3.0, and newer ones keep it.
-  let body = int32(196608) + params + zero()
-
-  // A failed send shows up as a closed connection when the answer is read.
-  send(link, int32(body.len() + 4) + body) catch unsent {}
-
-  let deadline = after(cfg.connect_timeout)
-  var rest = empty()
-  var first = ""
-  var auth = ""
-  var salted = empty()
-
-  while true {
-    let batch = receive(link, rest, [82, 69], deadline, none) catch e {
-      shut(link)
-      return e
-    }
-    rest = batch.rest
-    let m = batch.msgs[batch.msgs.len() - 1]
-
-    if m.kind == 69 {
-      shut(link)
-      raise(m.body)
-    }
-
-    let code = m.body.int32_be(0)
-
-    // 0: logged in. Wait until the server is ready, keeping what it says
-    // on the way: its version (ParameterStatus, "S") and the key for
-    // cancel requests (BackendKeyData, "K").
-    if code == 0 {
-      let ready = receive(link, rest, [90, 69], deadline, none) catch e {
-        shut(link)
-        return e
-      }
-
-      var pid = 0
-      var key = 0
-      var version = ""
-
-      for r in ready.msgs {
-        if r.kind == 69 {
-          shut(link)
-          raise(r.body)
-        }
-        if r.kind == 75 {
-          pid = r.body.int32_be(0)
-          key = r.body.int32_be(4)
-        }
-        if r.kind == 83 and cstring(r.body, 0) == "server_version" {
-          version = cstring(r.body, 15)
-        }
-      }
-
-      return Conn(link, cfg, pid, key, version, -1, none, none)
-    }
-
-    // Every other code asks for the password, in one form or another.
-    if code == 3 or code == 5 or code == 10 {
-      if cfg.password == "" {
-        shut(link)
-        return Unauthorized("postgres: the server asks {cfg.user}'s password, and the address has none (postgres://user:password@...)")
-      }
-    }
-
-    var reply = empty()
-
-    if code == 3 {
-      // Clear text, for servers set up that way (inside TLS, hopefully).
-      reply = cstr(cfg.password)
-
-    } else if code == 5 {
-      // MD5: an old method, kept for old servers.
-      let inner = crypto.md5((cfg.password + cfg.user).to_bytes()).hex()
-      reply = cstr("md5" + crypto.md5(inner.to_bytes() + m.body.slice(4, 8)).hex())
-
-    } else if code == 10 {
-      // SCRAM-SHA-256 (RFC 5802, 7677): the password itself never travels.
-      let offered = mechanisms(m.body)
-      if not has_text(offered, "SCRAM-SHA-256") {
-        shut(link)
-        return Unauthorized("postgres: the server offers no login method BinX knows ({offered.join(", ")})")
-      }
-
-      first = "n=,r={base64.encode(crypto.random_bytes(18))}"
-      let msg = "n,,{first}"
-      reply = cstr("SCRAM-SHA-256") + int32(msg.len()) + msg.to_bytes()
-
-    } else if code == 11 {
-      // The server's challenge: its nonce (ours, extended), the salt, and
-      // how many rounds to hash the password.
-      let server_first = m.body.slice(4, m.body.len()).to_string() ?? ""
-      let nonce = attribute(server_first, "r")
-      let salt = base64.decode(attribute(server_first, "s"))
-      let rounds = attribute(server_first, "i").to_int() ?? 0
-
-      let ours = attribute(first, "r")
-      if not nonce.starts_with(ours) or nonce.len() <= ours.len() or rounds < 1 {
-        shut(link)
-        return Unauthorized("postgres: the server's SCRAM answer is not valid")
-      }
-
-      salted = crypto.pbkdf2_sha256(cfg.password.to_bytes(), salt ?? empty(), rounds, 32)
-      let client_key = crypto.hmac_sha256(salted, "Client Key".to_bytes())
-      let stored = crypto.sha256(client_key)
-
-      let without_proof = "c=biws,r={nonce}"
-      auth = "{first},{server_first},{without_proof}"
-      let signature = crypto.hmac_sha256(stored, auth.to_bytes())
-
-      reply = "{without_proof},p={base64.encode(xor(client_key, signature))}".to_bytes()
-
-    } else if code == 12 {
-      // The server proves it knows the password too: an impostor can't.
-      let server_final = m.body.slice(4, m.body.len()).to_string() ?? ""
-      let server_key = crypto.hmac_sha256(salted, "Server Key".to_bytes())
-      let expected = crypto.hmac_sha256(server_key, auth.to_bytes())
-
-      if not crypto.equal(base64.decode(attribute(server_final, "v")) ?? empty(), expected) {
-        shut(link)
-        return Unauthorized("postgres: the server couldn't prove it knows the password: it may not be the real server")
-      }
-      continue
-
-    } else {
-      shut(link)
-      return Unauthorized("postgres: the server asks for a login method BinX doesn't support (code {code}): use scram-sha-256, md5 or password in pg_hba.conf")
-    }
-
-    send(link, message(112, reply)) catch unsent {}
-  }
+  parse_url(url).open()
 }
 
 // The SASL mechanisms the server offers.
@@ -432,139 +1436,7 @@ fn xor(a: Bytes, b: Bytes) -> Bytes {
   octets(out)
 }
 
-// The server's version, as it says it: "17.2", "16.6 (Debian 16.6-1)".
-fn server_version(db: Conn) -> String {
-  db.version
-}
-
-// A copy of the connection that waits at most `ms` milliseconds for each
-// answer (0: as long as it takes). Past it, the statement is cancelled on
-// the server and the call fails with Unavailable.
-fn with_timeout(db: Conn, ms: Int) -> Conn {
-  var c = db
-  c.cfg.timeout = if ms > 0 { ms } else { 0 }
-  c
-}
-
-// Closes the connection, telling the server. Closing a pool closes every
-// connection it holds; closing a connection borrowed from a pool gives it
-// back instead (see `acquire`).
-fn close(db: Conn) {
-  match db.home {
-    some(box) -> {
-      give_back(db, box)
-      return
-    }
-    none -> {}
-  }
-
-  match db.link {
-    Pooled(box) -> box.send(Shut)
-    _ -> {
-      // Terminate (X), so the server doesn't log a lost connection.
-      send(db.link, message(88, empty())) catch gone {}
-      shut(db.link)
-    }
-  }
-}
-
 // ================================================================ queries
-
-// Runs one statement with its values ($1, $2, ...; none is NULL) and gives
-// its rows.
-fn query(db: Conn, sql: String, params: List[String?]) -> List[Row]! {
-  execute(db, sql, params)?.rows
-}
-
-// Runs one statement and gives its only row: NotFound when it gives none,
-// Conflict when it gives more than one.
-fn one(db: Conn, sql: String, params: List[String?]) -> Row! {
-  let rows = query(db, sql, params)
-
-  if rows.len() == 0 {
-    return NotFound("postgres: the query gave no row")
-  }
-  if rows.len() > 1 {
-    return Conflict("postgres: the query gave {rows.len()} rows, and one was expected")
-  }
-
-  rows[0]
-}
-
-// Runs one statement with its values and gives how many rows it changed
-// (inserted, updated or deleted).
-fn exec(db: Conn, sql: String, params: List[String?]) -> Int! {
-  execute(db, sql, params)?.affected
-}
-
-// Runs SQL without values: one statement or several, separated by `;`
-// (migrations, settings). Gives how many rows the last one changed.
-fn run(db: Conn, sql: String) -> Int! {
-  match db.link {
-    Pooled(box) -> {
-      let c = borrow_for(db, box)
-      let n = run(c, sql) catch e {
-        give_back_after(c, box, e)
-        return e
-      }
-      give_back(c, box)
-      return n
-    }
-    _ -> {}
-  }
-
-  let t = trace_start(db, sql)
-  let n = run_now(db, sql) catch e {
-    trace_failed(db, t, e)
-    return e
-  }
-  trace_done(db, t, -1)
-  n
-}
-
-fn run_now(db: Conn, sql: String) -> Int! {
-  // The simple query protocol ("Q"): the only one that takes several
-  // statements at once.
-  send(db.link, message(81, cstr(sql)))
-
-  outcome(db, [], [])?.affected
-}
-
-fn execute(db: Conn, sql: String, params: List[String?]) -> Outcome! {
-  match db.link {
-    Pooled(box) -> {
-      let c = borrow_for(db, box)
-      let out = execute(c, sql, params) catch e {
-        give_back_after(c, box, e)
-        return e
-      }
-      give_back(c, box)
-      return out
-    }
-    _ -> {}
-  }
-
-  let t = trace_start(db, sql)
-  let out = execute_now(db, sql, params) catch e {
-    trace_failed(db, t, e)
-    return e
-  }
-  trace_done(db, t, out.rows.len())
-  out
-}
-
-fn execute_now(db: Conn, sql: String, params: List[String?]) -> Outcome! {
-  // The extended protocol, in one trip: Parse the SQL, Bind the values,
-  // Describe the columns, Execute, then Sync to end it.
-  let parse = message(80, cstr("") + cstr(sql) + int16(0))
-  let bind = message(66, cstr("") + cstr("") + values_of(params)? + int16(0))
-  let describe = message(68, octets([80]) + cstr(""))
-  let start = message(69, cstr("") + int32(0))
-
-  send(db.link, parse + bind + describe + start + sync())
-
-  outcome(db, [], [])
-}
 
 // The values of a Bind message: all as text (format 0), NULL as length -1.
 fn values_of(params: List[String?]) -> Bytes! {
@@ -582,56 +1454,6 @@ fn values_of(params: List[String?]) -> Bytes! {
   }
 
   out
-}
-
-// Reads the server's answer up to "ready for the next query" (Z). `types`
-// and `formats` describe the columns when they're known in advance (a
-// prepared statement); otherwise a RowDescription (T) says.
-fn outcome(db: Conn, types: List[Int], formats: List[Int]) -> Outcome! {
-  let batch = receive(db.link, empty(), [90], after(db.cfg.timeout), key_of(db))
-
-  var names: List[String] = []
-  var index: Map[String, Int] = {}
-  var kinds = types
-  var forms = formats
-  var rows: List[Row] = []
-  var affected = 0
-  var problem = empty()
-
-  // Messages BinX doesn't use (notices, settings changing, notifications
-  // meant for a listener) are passed over: a newer server may send new
-  // ones, and they never change the answer.
-  for m in batch.msgs {
-    if m.kind == 69 and problem.len() == 0 {
-      // The first error is the one that matters.
-      problem = m.body
-
-    } else if m.kind == 84 {
-      // RowDescription: the columns' names, types and formats.
-      let cols = describe_columns(m.body)
-      names = cols.names
-      kinds = cols.types
-      forms = cols.formats
-      index = {}
-      for i in 0..names.len() {
-        index[names[i]] = i
-      }
-
-    } else if m.kind == 68 {
-      rows.push(Row(names, index, kinds, forms, fields(m.body)))
-
-    } else if m.kind == 67 {
-      // CommandComplete: "INSERT 0 3", "UPDATE 2", "SELECT 10"...
-      let words = cstring(m.body, 0).split(" ")
-      affected = words[words.len() - 1].to_int() ?? 0
-    }
-  }
-
-  if problem.len() > 0 {
-    raise(problem)
-  }
-
-  Outcome(rows, affected)
 }
 
 fn describe_columns(body: Bytes) -> Columns {
@@ -677,33 +1499,6 @@ fn fields(body: Bytes) -> List[Bytes?] {
 
 // ================================================================ transactions
 
-// Starts a transaction: what it does is seen by others only after `commit`,
-// and `rollback` undoes it all.
-fn begin(db: Conn) -> ! {
-  run(db, "begin")
-}
-
-fn commit(db: Conn) -> ! {
-  run(db, "commit")
-}
-
-fn rollback(db: Conn) -> ! {
-  run(db, "rollback")
-}
-
-// A point inside a transaction to roll back to, without undoing all of it.
-fn savepoint(db: Conn, name: String) -> ! {
-  run(db, "savepoint {identifier(name)}")
-}
-
-fn rollback_to(db: Conn, name: String) -> ! {
-  run(db, "rollback to savepoint {identifier(name)}")
-}
-
-fn release_savepoint(db: Conn, name: String) -> ! {
-  run(db, "release savepoint {identifier(name)}")
-}
-
 /*
   Runs `work` in a transaction: committed if it succeeds, rolled back if
   it fails (and its failure passes up, unchanged). The way to write a
@@ -716,72 +1511,6 @@ fn release_savepoint(db: Conn, name: String) -> ! {
 
   On a pool, the whole transaction runs on one borrowed connection.
 */
-fn transaction(db: Conn, work: fn(Conn) -> !) -> ! {
-  transaction_with(db, "", work)
-}
-
-// `transaction` at an isolation level: "read committed" (PostgreSQL's
-// default), "repeatable read" or "serializable". Under the last two, a
-// transaction that clashes with another fails with Conflict (SQLSTATE
-// 40001): run it again.
-fn transaction_with(db: Conn, isolation: String, work: fn(Conn) -> !) -> ! {
-  var start = "begin"
-
-  if isolation != "" {
-    if not has_text(["read committed", "repeatable read", "serializable"], isolation) {
-      return Invalid("postgres: the isolation level is \"read committed\", \"repeatable read\" or \"serializable\", not \"{isolation}\"")
-    }
-    start = "begin isolation level {isolation}"
-  }
-
-  // A transaction needs one connection from start to end.
-  match db.link {
-    Pooled(box) -> {
-      let c = borrow_for(db, box)
-      transaction_with(c, isolation, work) catch e {
-        give_back_after(c, box, e)
-        return e
-      }
-      give_back(c, box)
-      return
-    }
-    _ -> {}
-  }
-
-  run(db, start)
-
-  work(db) catch e {
-    // Undo, then fail with the same error. If even the rollback can't
-    // reach the server, the server undoes it when the connection drops.
-    run(db, "rollback") catch ignored {}
-    return e
-  }
-
-  run(db, "commit")
-}
-
-// Where the connection stands: "idle", "transaction" (inside one) or
-// "failed" (inside one where a statement failed: only rollback works).
-fn status(db: Conn) -> String! {
-  match db.link {
-    Pooled(_) -> return "idle"
-    _ -> {}
-  }
-
-  send(db.link, sync())
-
-  let batch = receive(db.link, empty(), [90], after(db.cfg.timeout), key_of(db))
-  let state = batch.msgs[batch.msgs.len() - 1].body.byte(0)
-
-  // ReadyForQuery's one byte: I(dle), T(ransaction), E(rror).
-  if state == 84 {
-    return "transaction"
-  }
-  if state == 69 {
-    return "failed"
-  }
-  "idle"
-}
 
 // A name for SQL, quoted: "Order" stays "Order", and a quote inside is
 // doubled, so it can't end the name early.
@@ -806,107 +1535,6 @@ fn identifier(name: String) -> String {
   A statement belongs to the connection that prepared it: on a pool, take
   one with `acquire` first.
 */
-fn prepare(db: Conn, sql: String) -> Statement! {
-  match db.link {
-    Pooled(_) -> return Invalid("postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
-    _ -> {}
-  }
-
-  let name = "binx_{crypto.random_bytes(8).hex()}"
-
-  // Parse it under its name, and Describe it: what it takes and gives.
-  let parse = message(80, cstr(name) + cstr(sql) + int16(0))
-  let describe = message(68, octets([83]) + cstr(name))
-
-  send(db.link, parse + describe + sync())
-
-  let batch = receive(db.link, empty(), [90], after(db.cfg.timeout), key_of(db))
-
-  var params = 0
-  var cols = Columns([], [], [])
-
-  for m in batch.msgs {
-    if m.kind == 69 {
-      raise(m.body)
-    }
-
-    // ParameterDescription (t): how many values. RowDescription (T): what
-    // comes back (NoData, n, when nothing does).
-    if m.kind == 116 {
-      params = m.body.int16_be(0)
-    }
-    if m.kind == 84 {
-      cols = describe_columns(m.body)
-    }
-  }
-
-  var formats: List[Int] = []
-  for t in cols.types {
-    formats.push(if binary_type(t) { 1 } else { 0 })
-  }
-
-  Statement(db, name, sql, params, cols.names, cols.types, formats)
-}
-
-// Runs the statement with these values, and gives its rows.
-fn fetch(s: Statement, params: List[String?]) -> List[Row]! {
-  run_statement(s, params)?.rows
-}
-
-// Runs the statement with these values, and gives how many rows it changed.
-fn apply(s: Statement, params: List[String?]) -> Int! {
-  run_statement(s, params)?.affected
-}
-
-fn run_statement(s: Statement, params: List[String?]) -> Outcome! {
-  let t = trace_start(s.db, s.sql)
-  let out = run_statement_now(s, params) catch e {
-    trace_failed(s.db, t, e)
-    return e
-  }
-  trace_done(s.db, t, out.rows.len())
-  out
-}
-
-fn run_statement_now(s: Statement, params: List[String?]) -> Outcome! {
-  if params.len() != s.params {
-    return Invalid("postgres: this statement takes {s.params} values, got {params.len()}")
-  }
-
-  // One result format per column.
-  var formats = int16(s.formats.len())
-  for f in s.formats {
-    formats = formats + int16(f)
-  }
-
-  let bind = message(66, cstr("") + cstr(s.name) + values_of(params)? + formats)
-  let start = message(69, cstr("") + int32(0))
-
-  send(s.db.link, bind + start + sync())
-
-  // No Describe: the columns are known since `prepare`.
-  let out = outcome(s.db, s.types, s.formats)
-
-  var index: Map[String, Int] = {}
-  for i in 0..s.names.len() {
-    index[s.names[i]] = i
-  }
-
-  var rows: List[Row] = []
-  for r in out.rows {
-    rows.push(Row(s.names, index, s.types, s.formats, r.values))
-  }
-
-  Outcome(rows, out.affected)
-}
-
-// Frees the statement on the server.
-fn release(s: Statement) -> ! {
-  // Close (C) a Statement (S), by name.
-  send(s.db.link, message(67, octets([83]) + cstr(s.name)) + sync())
-
-  outcome(s.db, [], [])
-}
 
 // The types whose binary form BinX reads: bool (16), bytea (17), int8
 // (20), int2 (21), int4 (23), date (1082), timestamp (1114), timestamptz
@@ -925,169 +1553,8 @@ fn binary_type(t: Int) -> Bool {
     db.copy_in("copy cities (name, population) from stdin with (format csv)",
                ["Montreal,1762949\n", "Laval,438366\n"])
 */
-fn copy_in(db: Conn, sql: String, data: List[String]) -> Int! {
-  let pieces: Channel[String] = channel()
-
-  for d in data {
-    pieces.send(d)
-  }
-  pieces.close()
-
-  copy_in_from(db, sql, pieces)
-}
-
-// As `copy_in`, reading the pieces from a channel until it's closed: for
-// data too big to hold at once (another process reads a file and sends it).
-fn copy_in_from(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
-  match db.link {
-    Pooled(box) -> {
-      let c = borrow_for(db, box)
-      let n = copy_in_from(c, sql, pieces) catch e {
-        give_back_after(c, box, e)
-        return e
-      }
-      give_back(c, box)
-      return n
-    }
-    _ -> {}
-  }
-
-  let t = trace_start(db, sql)
-  let n = copy_in_now(db, sql, pieces) catch e {
-    trace_failed(db, t, e)
-    return e
-  }
-  trace_done(db, t, -1)
-  n
-}
-
-fn copy_in_now(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
-  send(db.link, message(81, cstr(sql)))
-
-  // The server answers CopyInResponse (G) when it's ready for the data, or
-  // an error and ReadyForQuery (Z) when the SQL is wrong.
-  let start = receive(db.link, empty(), [71, 90], after(db.cfg.timeout), key_of(db))
-  let last = start.msgs[start.msgs.len() - 1]
-
-  if last.kind == 90 {
-    for m in start.msgs {
-      if m.kind == 69 {
-        raise(m.body)
-      }
-    }
-    return Invalid("postgres: copy_in needs a COPY ... FROM STDIN statement")
-  }
-
-  // CopyData (d) for each piece, sent in batches of about 64 KB.
-  var batch = empty()
-
-  for piece in pieces {
-    batch = batch + message(100, piece.to_bytes())
-
-    if batch.len() >= 65536 {
-      send(db.link, batch)
-      batch = empty()
-    }
-  }
-
-  // CopyDone (c), then the result.
-  send(db.link, batch + message(99, empty()))
-
-  outcome(db, [], [])?.affected
-}
-
-// COPY ... TO STDOUT: gives everything the COPY writes, as one String.
-fn copy_out(db: Conn, sql: String) -> String! {
-  let pieces: Channel[String] = channel()
-  copy_out_to(db, sql, pieces)
-  pieces.close()
-
-  var parts: List[String] = []
-  for p in pieces {
-    parts.push(p)
-  }
-
-  parts.join("")
-}
-
-// As `copy_out`, sending each piece (usually one row) to `pieces` as it
-// arrives, for results too big to hold at once. Gives how many rows.
-fn copy_out_to(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
-  match db.link {
-    Pooled(box) -> {
-      let c = borrow_for(db, box)
-      let n = copy_out_to(c, sql, pieces) catch e {
-        give_back_after(c, box, e)
-        return e
-      }
-      give_back(c, box)
-      return n
-    }
-    _ -> {}
-  }
-
-  let t = trace_start(db, sql)
-  let n = copy_out_now(db, sql, pieces) catch e {
-    trace_failed(db, t, e)
-    return e
-  }
-  trace_done(db, t, n)
-  n
-}
-
-fn copy_out_now(db: Conn, sql: String, pieces: Channel[String]) -> Int! {
-  send(db.link, message(81, cstr(sql)))
-
-  let deadline = after(db.cfg.timeout)
-  var rest = empty()
-  var problem = empty()
-  var rows = 0
-  var copying = false
-
-  // What has arrived, a little at a time, so a huge COPY never sits in
-  // memory: each CopyData (d) goes straight to the channel.
-  while true {
-    let batch = receive(db.link, rest, [0, 90], deadline, key_of(db))
-    rest = batch.rest
-
-    for m in batch.msgs {
-      if m.kind == 72 {
-        // CopyOutResponse: the data follows.
-        copying = true
-
-      } else if m.kind == 100 {
-        pieces.send(m.body.to_string() ?? "")
-
-      } else if m.kind == 67 {
-        // CommandComplete: "COPY 3".
-        let words = cstring(m.body, 0).split(" ")
-        rows = words[words.len() - 1].to_int() ?? 0
-
-      } else if m.kind == 69 and problem.len() == 0 {
-        problem = m.body
-      }
-    }
-
-    // ReadyForQuery (Z): the end.
-    if batch.done {
-      if problem.len() > 0 {
-        raise(problem)
-      }
-      if not copying {
-        return Invalid("postgres: copy_out needs a COPY ... TO STDOUT statement")
-      }
-      return rows
-    }
-  }
-}
 
 // ================================================================ notifications
-
-// Sends a notification on `channel` to every connection listening there.
-// It's delivered when the transaction it's in commits (at once outside one).
-fn notify(db: Conn, channel: String, payload: String) -> ! {
-  exec(db, "select pg_notify($1, $2)", [channel, payload])
-}
 
 /*
   Listens on `channels` with a connection of its own, owned by a new
@@ -1104,108 +1571,20 @@ fn listen(url: String, channels: List[String]) -> Listener! {
   let db = connect(url)
 
   for ch in channels {
-    run(db, "listen {identifier(ch)}") catch e {
-      close(db)
+    db.run("listen {identifier(ch)}") catch e {
+      db.close()
       return e
     }
   }
 
   let notes: Channel[Notification] = channel()
   let quit: Channel[Int] = channel()
-  spawn deliver(db, notes, quit)
+  spawn db.deliver(notes, quit)
 
   Listener(notes, quit)
 }
 
-// The listening process: waits on the connection and passes each
-// NotificationResponse (A) on, looking twice a second whether it should
-// stop.
-fn deliver(db: Conn, notes: Channel[Notification], quit: Channel[Int]) {
-  var buf = empty()
-
-  while true {
-    // Asked to stop?
-    match quit.receive_within(0) {
-      some(_) -> {
-        close(db)
-        notes.close()
-        return
-      }
-      none -> {}
-    }
-
-    // Up to half a second for the server, then look at `quit` again.
-    let chunk = recv(db.link, after(500)) catch quiet {
-      continue
-    }
-
-    // none: the server closed the connection. Closing the channel tells
-    // whoever reads it.
-    match chunk {
-      none -> {
-        close(db)
-        notes.close()
-        return
-      }
-      some(c) -> buf = buf + c
-    }
-
-    let got = split(buf, []) catch bad {
-      close(db)
-      notes.close()
-      return
-    }
-    buf = got.rest
-
-    // NotificationResponse (A): the sender's pid, the channel, the payload.
-    for m in got.msgs {
-      if m.kind == 65 {
-        let name = cstring(m.body, 4)
-        let payload = cstring(m.body, 4 + name.len() + 1)
-        notes.send(Notification(name, payload, m.body.int32_be(0)))
-      }
-    }
-  }
-}
-
-// Stops listening, and closes the connection (within half a second).
-fn stop(l: Listener) {
-  l.quit.send(1)
-}
-
 // ================================================================ cancelling
-
-// Asks the server to stop the statement this connection is running, from
-// any process: that statement fails with Unavailable (SQLSTATE 57014), and
-// the connection stays usable. Does nothing if none is running.
-fn cancel(db: Conn) -> ! {
-  match key_of(db) {
-    some(k) -> send_cancel(k)
-    none -> Invalid("postgres: a pool runs statements on many connections: cancel one taken with db.acquire()")
-  }
-}
-
-// A CancelRequest goes on a new connection of its own: 16 bytes, the code
-// 80877102, and the session's key.
-fn send_cancel(k: Key) -> ! {
-  let tcp = net.connect_within(k.host, k.port, 2000) catch e {
-    return Unavailable("postgres: {e.message}")
-  }
-
-  tcp.write_bytes(int32(16) + int32(80877102) + int32(k.pid) + int32(k.key))
-
-  // The server closes it once done: waiting for that (a second at most)
-  // means the cancel has reached it when this returns.
-  let _ = tcp.read_bytes_within(1000) catch slow { none }
-  tcp.close()
-}
-
-fn key_of(db: Conn) -> Key? {
-  match db.link {
-    Pooled(_) -> none
-    _ -> Key(db.cfg.host, db.cfg.port, db.pid, db.key)
-  }
-}
 
 // The moment `ms` milliseconds from now, or 0 (no limit) for 0.
 fn after(ms: Int) -> Int {
@@ -1248,59 +1627,6 @@ fn after(ms: Int) -> Int {
 type Tracer {
   start: fn(List[String]) -> String
   end: fn(String, List[String])
-}
-
-// A copy of the connection (or pool) whose statements are reported to
-// `start` and `end`.
-fn traced(db: Conn, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
-  var c = db
-  c.tracer = Tracer(start, end)
-  c
-}
-
-// Tells the tracer a statement starts; gives its token ("" without one).
-fn trace_start(db: Conn, sql: String) -> String {
-  match db.tracer {
-    none -> ""
-    some(t) -> {
-      let start = t.start
-      start([
-        "db.system.name", "postgresql",
-        "db.namespace", db.cfg.database,
-        "db.operation.name", operation_of(sql),
-        "db.query.text", sql,
-        "server.address", db.cfg.host,
-        "server.port", "{db.cfg.port}",
-      ])
-    }
-  }
-}
-
-// The statement ended well: with `rows` rows, or -1 for a statement that
-// gives none.
-fn trace_done(db: Conn, token: String, rows: Int) {
-  match db.tracer {
-    none -> {}
-    some(t) -> {
-      let end = t.end
-      end(token, if rows >= 0 { ["db.response.returned_rows", "{rows}"] } else { [] })
-    }
-  }
-}
-
-fn trace_failed(db: Conn, token: String, e: Error) {
-  match db.tracer {
-    none -> {}
-    some(t) -> {
-      let end = t.end
-      match e.fields["code"] {
-        // The server's message alone: its detail can quote the row's
-        // values, which must stay out of traces.
-        some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", "postgres: {e.fields["message"] ?? "error"} [{code}]"])
-        none -> end(token, ["error.type", kind_text(e.kind), "error.message", e.message])
-      }
-    }
-  }
 }
 
 // A failure's kind as text, for error.type.
@@ -1385,22 +1711,12 @@ fn pool(url: String, size: Int) -> Conn! {
   }
 
   let cfg = parse_url(url)
-  let first = open(cfg)
+  let first = cfg.open()
 
   let box: Channel[Ask] = channel()
   spawn keep(box, cfg, size, first)
 
   Conn(Pooled(box), cfg, 0, 0, first.version, -1, none, none)
-}
-
-// Takes a connection of the pool for yourself: for a prepared statement, a
-// cancel, or several calls in a row on one connection. Give it back with
-// `close()`.
-fn acquire(db: Conn) -> Conn! {
-  match db.link {
-    Pooled(box) -> borrow_for(db, box)
-    _ -> Invalid("postgres: acquire takes a connection from a pool (postgres.pool)")
-  }
 }
 
 // What the pool's process is asked.
@@ -1462,7 +1778,7 @@ fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
             if healthy and not closed {
               idle[id] = c
             } else {
-              shut(c.link)
+              c.link.shut()
               count -= 1
             }
           }
@@ -1478,7 +1794,7 @@ fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
         match lent[id] {
           some(c) -> {
             lent.remove(id)
-            shut(c.link)
+            c.link.shut()
             count -= 1
           }
           none -> {}
@@ -1490,7 +1806,7 @@ fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
         closed = true
 
         for c in idle.values() {
-          close(c)
+          c.close()
         }
         idle = {}
 
@@ -1520,7 +1836,7 @@ fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
         idle.remove(oldest)
 
       } else if count < size {
-        match open(cfg) {
+        match cfg.open() {
           ok(c) -> {
             conn = c
             count += 1
@@ -1560,15 +1876,6 @@ fn guard(who: Process, id: Int, box: Channel[Ask]) {
   box.send(Lost(id))
 }
 
-// After a failure: a connection the failure broke goes back to be
-// closed; any other is given back as usual.
-fn give_back_after(c: Conn, box: Channel[Ask], e: Error) {
-  match e.fields["broken"] {
-    some(_) -> box.send(Give(c.lent, false))
-    none -> give_back(c, box)
-  }
-}
-
 // Asks the pool for a connection, and waits for it.
 fn borrow(box: Channel[Ask]) -> Conn! {
   let reply: Channel[Conn!] = channel()
@@ -1578,180 +1885,7 @@ fn borrow(box: Channel[Ask]) -> Conn! {
   reply.receive() ?? Unavailable("postgres: the pool is closed")
 }
 
-// Borrows a connection for `db`'s work: it reports to `db`'s tracer.
-fn borrow_for(db: Conn, box: Channel[Ask]) -> Conn! {
-  var c = borrow(box)?
-  c.tracer = db.tracer
-  c
-}
-
-// Gives a borrowed connection back: idle again if it's healthy (after
-// rolling back a transaction left open), closed if it's broken.
-fn give_back(c: Conn, box: Channel[Ask]) {
-  // Without its tracer: rolling back for the pool isn't your statement.
-  let mine = Conn(c.link, c.cfg, c.pid, c.key, c.version, -1, none, none)
-
-  let state = status(mine) catch broken { "broken" }
-  var healthy = state == "idle"
-
-  if state == "transaction" or state == "failed" {
-    healthy = (run(mine, "rollback") catch failed { -1 }) >= 0
-  }
-
-  box.send(Give(c.lent, healthy))
-}
-
 // ================================================================ rows
-
-// The column `name` as text (as psql shows it); none if it is NULL.
-fn string(r: Row, name: String) -> String? {
-  text_at(r, position(r, name))
-}
-
-// The column `name` as an Int; none if it is NULL.
-fn int(r: Row, name: String) -> Int? {
-  let i = position(r, name)
-
-  match r.values[i] {
-    none -> none
-    some(v) -> {
-      // Binary integers are read as they are; anything else as text.
-      if r.formats[i] == 1 {
-        let t = r.types[i]
-        if t == 20 {
-          return v.int64_be(0)
-        }
-        if t == 23 {
-          return v.int32_be(0)
-        }
-        if t == 21 {
-          return v.int16_be(0)
-        }
-      }
-
-      let s = text_at(r, i) ?? ""
-      s.to_int() ?? wrong(name, s, "an Int")
-    }
-  }
-}
-
-// The column `name` as a Float; none if it is NULL.
-fn float(r: Row, name: String) -> Float? {
-  match text_at(r, position(r, name)) {
-    none -> none
-    some(v) -> v.to_float() ?? wrong_float(name, v)
-  }
-}
-
-// The column `name` as a Decimal (exact: for money and `numeric`); none if
-// it is NULL.
-fn decimal(r: Row, name: String) -> Decimal? {
-  match text_at(r, position(r, name)) {
-    none -> none
-    some(v) -> v.to_decimal() ?? wrong_decimal(name, v)
-  }
-}
-
-// The column `name` as a Bool; none if it is NULL.
-fn bool(r: Row, name: String) -> Bool? {
-  match text_at(r, position(r, name)) {
-    none -> none
-    some(v) -> {
-      if v != "t" and v != "f" {
-        let _ = wrong(name, v, "a Bool")
-      }
-      v == "t"
-    }
-  }
-}
-
-// The column `name` (a bytea) as Bytes; none if it is NULL.
-fn bytes(r: Row, name: String) -> Bytes? {
-  let i = position(r, name)
-
-  match r.values[i] {
-    none -> none
-    some(v) -> {
-      if r.formats[i] == 1 {
-        return v
-      }
-
-      // The text form: \x, then two hex digits per byte.
-      let s = v.to_string() ?? ""
-      if not s.starts_with("\\x") or s.len() % 2 != 0 {
-        let _ = wrong(name, s, "a bytea")
-      }
-
-      var out: List[Int] = []
-      var at = 2
-      while at < s.len() {
-        out.push(hex(s.byte(at)) * 16 + hex(s.byte(at + 1)))
-        at += 2
-      }
-      octets(out)
-    }
-  }
-}
-
-// The column `name` (a timestamptz, timestamp or date) as a time.Time, in
-// UTC; none if it is NULL. A timestamp without a time zone is read as UTC.
-fn timestamp(r: Row, name: String) -> time.Time? {
-  let i = position(r, name)
-
-  match r.values[i] {
-    none -> none
-    some(v) -> {
-      if r.formats[i] == 1 {
-        return moment(name, r.types[i], v)
-      }
-
-      let s = v.to_string() ?? ""
-
-      // PostgreSQL ends a timestamptz with "+00", where time.parse wants
-      // "+00:00"; a date gets its midnight.
-      var iso = if s.ends_with("+00") { s + ":00" } else { s }
-      if iso.len() == 10 {
-        iso = iso + " 00:00:00"
-      }
-
-      time.parse(iso) catch bad { wrong_time(name, s) }
-    }
-  }
-}
-
-// The column `name` (a one-dimensional array) as its items, as text:
-// {a,"b c",NULL} gives ["a", "b c", none]; none if it is NULL.
-fn list(r: Row, name: String) -> List[String?]? {
-  match text_at(r, position(r, name)) {
-    none -> none
-    some(s) -> parse_array(name, s)
-  }
-}
-
-// The names of the row's columns, in order.
-fn columns_of(r: Row) -> List[String] {
-  r.names
-}
-
-fn position(r: Row, name: String) -> Int {
-  match r.index[name] {
-    some(i) -> i
-    none -> panic("postgres: no column \"{name}\" in this row (its columns: {r.names.join(", ")})")
-  }
-}
-
-// Column `i` as text, whichever form it came in.
-fn text_at(r: Row, i: Int) -> String? {
-  match r.values[i] {
-    none -> none
-    some(v) -> {
-      if r.formats[i] == 0 {
-        return v.to_string() ?? ""
-      }
-      binary_text(r.types[i], v)
-    }
-  }
-}
 
 // A binary value written the way PostgreSQL writes its text form.
 fn binary_text(t: Int, v: Bytes) -> String {
@@ -2051,44 +2185,6 @@ fn raise(body: Bytes) -> ! {
 
 // ================================================================ the wire
 
-// Sends `data`, or fails: the connection is closed, and can't be used.
-fn send(link: Link, data: Bytes) -> ! {
-  var sent = false
-
-  match link {
-    Plain(c) -> sent = c.write_bytes(data)
-    Secure(c) -> sent = c.write_bytes(data)
-    Pooled(_) -> {}
-  }
-
-  if not sent {
-    return Unavailable("postgres: the connection is closed", {"broken": "yes"})
-  }
-}
-
-// Closes the socket (only the one owner of a connection does).
-fn shut(link: Link) {
-  match link {
-    Plain(c) -> c.close()
-    Secure(c) -> c.close()
-    Pooled(_) -> {}
-  }
-}
-
-// The next bytes from the server: none when it closed the connection,
-// Unavailable once `deadline` (a time.now_ms() moment; 0 for none) passed.
-fn recv(link: Link, deadline: Int) -> Bytes?! {
-  var got: Bytes? = none
-
-  match link {
-    Plain(c) -> got = if deadline == 0 { c.read_bytes() } else { c.read_bytes_within(deadline - time.now_ms())? }
-    Secure(c) -> got = if deadline == 0 { c.read_bytes() } else { c.read_bytes_within(deadline - time.now_ms())? }
-    Pooled(_) -> {}
-  }
-
-  got
-}
-
 /*
   Messages, until one of the kinds in `stop` (and it). `rest` is what was
   read past the previous batch. A 0 in `stop` returns as soon as any whole
@@ -2100,56 +2196,6 @@ fn recv(link: Link, deadline: Int) -> Bytes?! {
   from (closed, a malformed message, no answer even to the cancel) are
   marked {"broken": "yes"}: close that connection.
 */
-fn receive(link: Link, rest: Bytes, stop: List[Int], deadline: Int, key: Key?) -> Batch! {
-  var msgs: List[Msg] = []
-  var buf = rest
-  var limit = deadline
-  var cancelled = false
-
-  while true {
-    let got = split(buf, stop)
-    buf = got.rest
-
-    for m in got.msgs {
-      msgs.push(m)
-    }
-
-    if got.done or (has(stop, 0) and msgs.len() > 0) {
-      if cancelled {
-        return Unavailable("postgres: no answer in time: the statement was cancelled", {"timeout": "yes"})
-      }
-      return Batch(msgs, buf, got.done)
-    }
-
-    let chunk = recv(link, limit) catch late {
-      var again = false
-
-      match key {
-        some(k) -> {
-          if not cancelled {
-            // Out of time: ask the server to cancel the statement, and
-            // read its answer, so the connection stays in step.
-            cancelled = true
-            again = true
-            send_cancel(k) catch unsent {}
-            limit = time.now_ms() + 2000
-          }
-        }
-        none -> {}
-      }
-
-      if again {
-        continue
-      }
-      return Unavailable("postgres: no answer in time: close this connection", {"timeout": "yes", "broken": "yes"})
-    }
-
-    match chunk {
-      none -> return Unavailable("postgres: the server closed the connection", {"broken": "yes"})
-      some(c) -> buf = buf + c
-    }
-  }
-}
 
 // The whole messages at the start of `buf`, up to one of the kinds in
 // `stop`: each is a kind byte, a length that counts itself but not the
@@ -2255,7 +2301,7 @@ fn parse_url(url: String) -> Config! {
         let eq = pair.find("=") ?? pair.len()
         let key = pair.slice(0, eq)
         let value = decode(pair.slice(if eq < pair.len() { eq + 1 } else { eq }, pair.len()))
-        cfg = setting(cfg, key, value)
+        cfg = cfg.setting(key, value)
       }
       rest = rest.slice(0, q)
     }
@@ -2321,48 +2367,6 @@ fn parse_url(url: String) -> Config! {
   }
 
   cfg
-}
-
-// One setting from the address.
-fn setting(cfg: Config, key: String, value: String) -> Config! {
-  var c = cfg
-
-  if key == "sslmode" {
-    if value == "disable" or value == "prefer" or value == "require" {
-      c.ssl = value
-    } else if value == "verify-ca" or value == "verify-full" {
-      // BinX always checks the certificate fully.
-      c.ssl = "require"
-    } else {
-      return Invalid("postgres: sslmode must be disable, prefer or require, not \"{value}\"")
-    }
-
-  } else if key == "sslrootcert" {
-    c.ca = value
-
-  } else if key == "application_name" {
-    c.application = value
-
-  } else if key == "connect_timeout" or key == "statement_timeout" or key == "timeout" {
-    let n = value.to_int() ?? -1
-    if n < 0 {
-      return Invalid("postgres: {key} must be a whole number, not \"{value}\"")
-    }
-
-    if key == "connect_timeout" {
-      // In seconds, as libpq reads it.
-      c.connect_timeout = n * 1000
-    } else if key == "statement_timeout" {
-      c.statement_timeout = n
-    } else {
-      c.timeout = n
-    }
-
-  } else {
-    return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name)")
-  }
-
-  c
 }
 
 // The last position of byte `b` in `s`, or -1.
