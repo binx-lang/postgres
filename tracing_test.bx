@@ -120,7 +120,12 @@ fn test_a_server_error_gives_its_sqlstate() {
 
   let h = heard()
   assert_eq(h.len(), 2)
-  assert(h[1].starts_with("end t1 error.type|23505|db.response.status_code|23505|error.message|postgres: duplicate key value"))
+  assert_eq(h[1], "end t1 error.type|23505|db.response.status_code|23505|error.message|postgres: duplicate key value violates unique constraint \"ids_pkey\" [23505]")
+  // The failure itself still has the detail, with the value.
+  match r {
+    ok(_) -> panic("it failed")
+    err(e) -> assert(e.message.contains("Key (id)=(1) already exists"))
+  }
   db.close()
 }
 

@@ -244,7 +244,7 @@ postgres: duplicate key value violates unique constraint "people_email_key". Key
 | `NotFound` | `one()` found no row | |
 | `Failed` | Anything else (a syntax error, a missing table) | |
 
-`e.fields` holds `"code"` (the SQLSTATE), plus `"constraint"`, `"table"`, `"column"` and `"schema"` when the server names them:
+`e.fields` holds `"code"` (the SQLSTATE) and `"message"` (the server's message alone: `e.message` also has its detail and hint, which can quote the row's values), plus `"constraint"`, `"table"`, `"column"` and `"schema"` when the server names them:
 
 ```
 fn sign_up(db: postgres.Conn, email: String, name: String) -> ! {
@@ -271,7 +271,7 @@ let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
 ```
 
 - **What's traced:** `query`, `one`, `exec`, `execute`, `run`, prepared statements (`fetch`, `apply`) and `copy_in`, `copy_out`; on a connection, on a pool (a connection it lends keeps the tracer, and so does `acquire`), and in a transaction, where `BEGIN` and `COMMIT` are statements too. The pool's own checks and rollbacks aren't reported: they aren't yours.
-- **What the tracer hears,** named as OpenTelemetry's database conventions name it: `db.system.name` (postgresql), `db.namespace` (the database), `db.operation.name` (the SQL's first word: SELECT, INSERT, COPY), `db.query.text`, `server.address` and `server.port`; then `db.response.returned_rows`, or for a failure `error.type` and `db.response.status_code` (the SQLSTATE, like `23505`) and the message.
+- **What the tracer hears,** named as OpenTelemetry's database conventions name it: `db.system.name` (postgresql), `db.namespace` (the database), `db.operation.name` (the SQL's first word: SELECT, INSERT, COPY), `db.query.text`, `server.address` and `server.port`; then `db.response.returned_rows`, or for a failure `error.type` and `db.response.status_code` (the SQLSTATE, like `23505`) and the server's message, without its detail: "duplicate key value violates unique constraint", never "Key (email)=(ana@example.com) already exists".
 - **Values are never sent:** `db.query.text` is the SQL with `$1`, `$2`. A value given as a parameter stays out of every trace, which is one more reason to [always use parameters](#sql-injection). `run` takes no parameters, so its SQL is sent as written: keep secrets out of SQL passed to `run`.
 - **Your own tracer:** any two functions with these types work, `fn(List[String]) -> String` and `fn(String, List[String])`: the attributes come in pairs, and what the first gives back (a token) is handed to the second.
 - **Without a tracer,** a statement only checks that its connection has none.

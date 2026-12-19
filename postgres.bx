@@ -1236,7 +1236,8 @@ fn after(ms: Int) -> Int {
   `db.response.returned_rows` when the statement gave rows; and, when it
   failed, `error.type` (the SQLSTATE code, or the failure's kind when the
   server gave none), `db.response.status_code` (the SQLSTATE) and
-  `error.message`.
+  `error.message`: the server's message and code, without its detail,
+  which can quote the row's values.
 
   query, one, exec, execute, run, prepared statements and copy are traced,
   on a connection, a pool (whose connections lent keep the tracer) or in a
@@ -1293,7 +1294,9 @@ fn trace_failed(db: Conn, token: String, e: Error) {
     some(t) -> {
       let end = t.end
       match e.fields["code"] {
-        some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", e.message])
+        // The server's message alone: its detail can quote the row's
+        // values, which must stay out of traces.
+        some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", "postgres: {e.fields["message"] ?? "error"} [{code}]"])
         none -> end(token, ["error.type", kind_text(e.kind), "error.message", e.message])
       }
     }
@@ -1983,8 +1986,9 @@ fn array(items: List[String?]) -> String {
     anything else           Failed
 
   The message holds the server's text, detail and hint, and the SQLSTATE
-  code in brackets. `e.fields` has "code", and "constraint", "table",
-  "column" and "schema" when the server names them.
+  code in brackets. `e.fields` has "code", "message" (the server's message
+  alone, without the detail and hint, which can quote a row's values), and
+  "constraint", "table", "column" and "schema" when the server names them.
 */
 fn raise(body: Bytes) -> ! {
   var f: Map[String, String] = {}
@@ -2014,7 +2018,9 @@ fn raise(body: Bytes) -> ! {
   }
   text = "{text} [{code}]"
 
-  var fields: Map[String, String] = {"code": code}
+  // The server's message alone, without detail or hint, which may quote
+  // the row's values: what a tracer is given (as Go's pgx gives).
+  var fields: Map[String, String] = {"code": code, "message": f["M"] ?? "error"}
   for pair in [["n", "constraint"], ["t", "table"], ["c", "column"], ["s", "schema"]] {
     match f[pair[0]] {
       some(v) -> fields[pair[1]] = v
