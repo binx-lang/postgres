@@ -1411,7 +1411,7 @@ fn connect(url: String) -> Conn! {
 }
 
 // The SASL mechanisms the server offers.
-fn mechanisms(body: Bytes) -> List[String] {
+private fn mechanisms(body: Bytes) -> List[String] {
   var names: List[String] = []
   var at = 4
 
@@ -1424,7 +1424,7 @@ fn mechanisms(body: Bytes) -> List[String] {
   names
 }
 
-fn has_text(xs: List[String], x: String) -> Bool {
+private fn has_text(xs: List[String], x: String) -> Bool {
   for y in xs {
     if y == x {
       return true
@@ -1434,7 +1434,7 @@ fn has_text(xs: List[String], x: String) -> Bool {
 }
 
 // The value of `key` in a SCRAM message: "r=abc,s=xyz,i=4096".
-fn attribute(text: String, key: String) -> String {
+private fn attribute(text: String, key: String) -> String {
   for part in text.split(",") {
     if part.starts_with("{key}=") {
       return part.slice(key.len() + 1, part.len())
@@ -1443,7 +1443,7 @@ fn attribute(text: String, key: String) -> String {
   ""
 }
 
-fn xor(a: Bytes, b: Bytes) -> Bytes {
+private fn xor(a: Bytes, b: Bytes) -> Bytes {
   var out: List[Int] = []
   for i in 0..a.len() {
     out.push(a.byte(i) ^ b.byte(i))
@@ -1454,7 +1454,7 @@ fn xor(a: Bytes, b: Bytes) -> Bytes {
 // ================================================================ queries
 
 // The values of a Bind message: all as text (format 0), NULL as length -1.
-fn values_of(params: List[String?]) -> Bytes! {
+private fn values_of(params: List[String?]) -> Bytes! {
   if params.len() > 65535 {
     return Invalid("postgres: at most 65535 values in one statement, got {params.len()}")
   }
@@ -1471,7 +1471,7 @@ fn values_of(params: List[String?]) -> Bytes! {
   out
 }
 
-fn describe_columns(body: Bytes) -> Columns {
+private fn describe_columns(body: Bytes) -> Columns {
   var names: List[String] = []
   var types: List[Int] = []
   var formats: List[Int] = []
@@ -1493,7 +1493,7 @@ fn describe_columns(body: Bytes) -> Columns {
 }
 
 // The values in a DataRow, as they came: none for NULL.
-fn fields(body: Bytes) -> List[Bytes?] {
+private fn fields(body: Bytes) -> List[Bytes?] {
   var values: List[Bytes?] = []
   var at = 2
 
@@ -1554,7 +1554,7 @@ fn identifier(name: String) -> String {
 // The types whose binary form BinX reads: bool (16), bytea (17), int8
 // (20), int2 (21), int4 (23), date (1082), timestamp (1114), timestamptz
 // (1184) and uuid (2950).
-fn binary_type(t: Int) -> Bool {
+private fn binary_type(t: Int) -> Bool {
   has([16, 17, 20, 21, 23, 1082, 1114, 1184, 2950], t)
 }
 
@@ -1602,7 +1602,7 @@ fn listen(url: String, channels: List[String]) -> Listener! {
 // ================================================================ cancelling
 
 // The moment `ms` milliseconds from now, or 0 (no limit) for 0.
-fn after(ms: Int) -> Int {
+private fn after(ms: Int) -> Int {
   if ms > 0 { time.now_ms() + ms } else { 0 }
 }
 
@@ -1645,7 +1645,7 @@ type Tracer {
 }
 
 // A failure's kind as text, for error.type.
-fn kind_text(k: Failure) -> String {
+private fn kind_text(k: Failure) -> String {
   match k {
     NotFound -> "NotFound"
     Invalid -> "Invalid"
@@ -1659,7 +1659,7 @@ fn kind_text(k: Failure) -> String {
 
 // The SQL's first word, in capitals: SELECT, INSERT, WITH, COPY. Comments
 // before it are skipped.
-fn operation_of(sql: String) -> String {
+private fn operation_of(sql: String) -> String {
   var at = 0
   let n = sql.len()
 
@@ -1698,7 +1698,7 @@ fn operation_of(sql: String) -> String {
   sql.slice(at, end).upper()
 }
 
-fn is_word(b: Int) -> Bool {
+private fn is_word(b: Int) -> Bool {
   (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
 }
 
@@ -1759,7 +1759,7 @@ type Waiter {
 // The pool's process: owns every connection, and lends them one at a time.
 // Idle connections and waiting processes are kept in Maps, which keep the
 // order things were added in: the first key is the oldest.
-fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
   var idle: Map[Int, Conn] = {0: first}
   var lent: Map[Int, Conn] = {}
   var guards: Map[Int, Process] = {}
@@ -1886,13 +1886,13 @@ fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
 // Waits for the borrowing process to end, and tells the pool if it ended
 // still holding the connection. (When the connection comes back first, the
 // pool stops this guard.)
-fn guard(who: Process, id: Int, box: Channel[Ask]) {
+private fn guard(who: Process, id: Int, box: Channel[Ask]) {
   let _ = who.wait()
   box.send(Lost(id))
 }
 
 // Asks the pool for a connection, and waits for it.
-fn borrow(box: Channel[Ask]) -> Conn! {
+private fn borrow(box: Channel[Ask]) -> Conn! {
   let reply: Channel[Conn!] = channel()
   box.send(Take(reply, process.current()))
 
@@ -1903,7 +1903,7 @@ fn borrow(box: Channel[Ask]) -> Conn! {
 // ================================================================ rows
 
 // A binary value written the way PostgreSQL writes its text form.
-fn binary_text(t: Int, v: Bytes) -> String {
+private fn binary_text(t: Int, v: Bytes) -> String {
   if t == 16 {
     return if v.byte(0) == 1 { "t" } else { "f" }
   }
@@ -1971,7 +1971,7 @@ fn binary_text(t: Int, v: Bytes) -> String {
 
 // A day (days since 1970-01-01) as YYYY-MM-DD, with " BC" before year 1.
 // Howard Hinnant's civil_from_days, which works for any day.
-fn civil(days: Int) -> String {
+private fn civil(days: Int) -> String {
   let z = days + 719468
   let era = floor_div(z, 146097)
   let doe = z - era * 146097
@@ -1990,16 +1990,16 @@ fn civil(days: Int) -> String {
 }
 
 // Division that rounds down, for negative numbers too (-1 / 2 is -1).
-fn floor_div(a: Int, b: Int) -> Int {
+private fn floor_div(a: Int, b: Int) -> Int {
   let q = a / b
   if a % b != 0 and (a < 0) != (b < 0) { q - 1 } else { q }
 }
 
-fn two(n: Int) -> String {
+private fn two(n: Int) -> String {
   if n < 10 { "0{n}" } else { "{n}" }
 }
 
-fn four(n: Int) -> String {
+private fn four(n: Int) -> String {
   var s = "{n}"
   while s.len() < 4 {
     s = "0" + s
@@ -2010,7 +2010,7 @@ fn four(n: Int) -> String {
 // A binary date or timestamp as a time.Time, if it can hold it: a Time
 // counts nanoseconds since 1970 in an Int, so from the year 1677 to 2262.
 // (infinity, and years past those, stop the program with what it holds.)
-fn moment(name: String, t: Int, v: Bytes) -> time.Time {
+private fn moment(name: String, t: Int, v: Bytes) -> time.Time {
   let shown = binary_text(t, v)
 
   // Microseconds since 2000-01-01 UTC, which is 946684800 seconds after
@@ -2034,7 +2034,7 @@ fn moment(name: String, t: Int, v: Bytes) -> time.Time {
 }
 
 // An array's text form, in one dimension: {a,"b c",NULL}.
-fn parse_array(name: String, s: String) -> List[String?] {
+private fn parse_array(name: String, s: String) -> List[String?] {
   if not s.starts_with("\{") or not s.ends_with("\}") {
     let _ = wrong(name, s, "an array")
   }
@@ -2080,19 +2080,19 @@ fn parse_array(name: String, s: String) -> List[String?] {
   items
 }
 
-fn wrong(name: String, v: String, kind: String) -> Int {
+private fn wrong(name: String, v: String, kind: String) -> Int {
   panic("postgres: column \"{name}\" holds \"{v}\", not {kind}")
 }
 
-fn wrong_float(name: String, v: String) -> Float {
+private fn wrong_float(name: String, v: String) -> Float {
   panic("postgres: column \"{name}\" holds \"{v}\", not a Float")
 }
 
-fn wrong_decimal(name: String, v: String) -> Decimal {
+private fn wrong_decimal(name: String, v: String) -> Decimal {
   panic("postgres: column \"{name}\" holds \"{v}\", not a Decimal")
 }
 
-fn wrong_time(name: String, v: String) -> time.Time {
+private fn wrong_time(name: String, v: String) -> time.Time {
   panic("postgres: column \"{name}\" holds \"{v}\", not a time")
 }
 
@@ -2139,7 +2139,7 @@ fn array(items: List[String?]) -> String {
   alone, without the detail and hint, which can quote a row's values), and
   "constraint", "table", "column" and "schema" when the server names them.
 */
-fn raise(body: Bytes) -> ! {
+private fn raise(body: Bytes) -> ! {
   var f: Map[String, String] = {}
   var at = 0
 
@@ -2216,7 +2216,7 @@ fn raise(body: Bytes) -> ! {
 // `stop`: each is a kind byte, a length that counts itself but not the
 // kind, then the body. `rest` keeps what comes after (often the start of
 // the next message).
-fn split(buf: Bytes, stop: List[Int]) -> Batch! {
+private fn split(buf: Bytes, stop: List[Int]) -> Batch! {
   var msgs: List[Msg] = []
   var at = 0
 
@@ -2239,7 +2239,7 @@ fn split(buf: Bytes, stop: List[Int]) -> Batch! {
   Batch(msgs, buf.slice(at, buf.len()), false)
 }
 
-fn has(xs: List[Int], x: Int) -> Bool {
+private fn has(xs: List[Int], x: Int) -> Bool {
   for y in xs {
     if y == x {
       return true
@@ -2249,30 +2249,30 @@ fn has(xs: List[Int], x: Int) -> Bool {
 }
 
 // A message: its kind, its length (counting the length itself), its body.
-fn message(kind: Int, body: Bytes) -> Bytes {
+private fn message(kind: Int, body: Bytes) -> Bytes {
   octets([kind]) + int32(body.len() + 4) + body
 }
 
 // Sync (S): ends a group of messages; the server answers ReadyForQuery.
-fn sync() -> Bytes {
+private fn sync() -> Bytes {
   message(83, empty())
 }
 
-fn int32(n: Int) -> Bytes {
+private fn int32(n: Int) -> Bytes {
   octets([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
 }
 
-fn int16(n: Int) -> Bytes {
+private fn int16(n: Int) -> Bytes {
   octets([(n >> 8) & 255, n & 255])
 }
 
 // `s` and the zero byte that ends strings in the protocol.
-fn cstr(s: String) -> Bytes {
+private fn cstr(s: String) -> Bytes {
   s.to_bytes() + zero()
 }
 
 // The zero-terminated string at `at`.
-fn cstring(b: Bytes, at: Int) -> String {
+private fn cstring(b: Bytes, at: Int) -> String {
   var end = at
   while end < b.len() and b.byte(end) != 0 {
     end += 1
@@ -2280,22 +2280,22 @@ fn cstring(b: Bytes, at: Int) -> String {
   b.slice(at, end).to_string() ?? ""
 }
 
-fn octets(xs: List[Int]) -> Bytes {
+private fn octets(xs: List[Int]) -> Bytes {
   Bytes.from_list(xs) ?? empty()
 }
 
-fn zero() -> Bytes {
+private fn zero() -> Bytes {
   octets([0])
 }
 
-fn empty() -> Bytes {
+private fn empty() -> Bytes {
   "".to_bytes()
 }
 
 // ================================================================ addresses
 
 // postgres://user:password@host:port/database?setting=value&...
-fn parse_url(url: String) -> Config! {
+private fn parse_url(url: String) -> Config! {
   var rest = ""
 
   if url.starts_with("postgres://") {
@@ -2385,7 +2385,7 @@ fn parse_url(url: String) -> Config! {
 }
 
 // The last position of byte `b` in `s`, or -1.
-fn last(s: String, b: Int) -> Int {
+private fn last(s: String, b: Int) -> Int {
   var i = s.len() - 1
   while i >= 0 {
     if s.byte(i) == b {
@@ -2397,7 +2397,7 @@ fn last(s: String, b: Int) -> Int {
 }
 
 // Undoes %XX escapes (a password with an @ is written %40).
-fn decode(s: String) -> String {
+private fn decode(s: String) -> String {
   if not s.contains("%") {
     return s
   }
@@ -2419,7 +2419,7 @@ fn decode(s: String) -> String {
   String.from_bytes(out) ?? s
 }
 
-fn hex(c: Int) -> Int {
+private fn hex(c: Int) -> Int {
   if c >= 48 and c <= 57 {
     return c - 48
   }
