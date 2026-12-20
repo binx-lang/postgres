@@ -136,8 +136,8 @@ Each gives `none` for NULL. Asking for a column the row doesn't have, or reading
 
 ```
 db.transaction(fn(tx) -> ! {
-  tx.exec("update accounts set cents = cents - $1 where id = $2", ["{amount}", from])
-  tx.exec("update accounts set cents = cents + $1 where id = $2", ["{amount}", to])
+  tx.exec("update accounts set cents = cents - $1 where id = $2", ["{amount}", "{from}"])
+  tx.exec("update accounts set cents = cents + $1 where id = $2", ["{amount}", "{to}"])
 })
 ```
 

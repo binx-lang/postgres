@@ -25,7 +25,7 @@ export PG_VERSION=$version
 name=binx-postgres-test
 standby=binx-postgres-standby
 net=binx-postgres-net
-docker rm -f "$name" "$standby" >/dev/null 2>&1 || true
+docker rm -fv "$name" "$standby" >/dev/null 2>&1 || true
 docker network rm "$net" >/dev/null 2>&1 || true
 docker network create "$net" >/dev/null
 docker run -d --name "$name" --network "$net" -p 127.0.0.1:55432:5432 \
@@ -36,7 +36,7 @@ docker run -d --name "$name" --network "$net" -p 127.0.0.1:55432:5432 \
     && cp /testdata/init.sql /docker-entrypoint-initdb.d/ \
     && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.pem \
        -c ssl_key_file=/tmp/server.key -c ssl_ca_file=/tmp/ca.pem -c hba_file=/testdata/pg_hba.conf' >/dev/null
-trap 'docker rm -f "$name" "$standby" >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1' EXIT
+trap 'docker rm -fv "$name" "$standby" >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1' EXIT
 i=0
 until docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres 2>/dev/null && \
       docker exec "$name" psql -qtA -U postgres -c "select 1 from pg_database where datname = 'shop'" 2>/dev/null | grep -q 1; do
