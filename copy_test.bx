@@ -167,9 +167,9 @@ fn garbled(l: net.Listener) {
 }
 
 fn test_a_listener_ends_on_garbage() -> ! {
-  let l = net.listen(55531) ?? panic("port 55531 is taken")
+  let l = net.listen(25531) ?? panic("port 25531 is taken")
   spawn garbled(l)
-  let orders = postgres.listen("postgres://ana@127.0.0.1:55531/shop?sslmode=disable", ["orders"])
+  let orders = postgres.listen("postgres://ana@127.0.0.1:25531/shop?sslmode=disable", ["orders"])
   assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
   l.close_listener()
 }

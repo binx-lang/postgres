@@ -104,7 +104,7 @@ fn test_addresses() {
   assert_eq(connected("postgres://a@localhost:x/shop"), "postgres: the port in the address must be a number from 1 to 65535")
   assert_eq(connected("postgres://a@[::1]:0/shop"), "postgres: the port in the address must be a number from 1 to 65535")
   assert_eq(connected("postgres://a@localhost/shop?sslmode=maybe"), "postgres: sslmode must be disable, prefer or require, not \"maybe\"")
-  assert_eq(connected("postgres://a@localhost/shop?retries=5"), "postgres: unknown setting \"retries\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path)")
+  assert_eq(connected("postgres://a@localhost/shop?retries=5"), "postgres: unknown setting \"retries\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts)")
   assert_eq(connected("postgres://a@localhost/shop?timeout=soon"), "postgres: timeout must be a whole number, not \"soon\"")
   assert_eq(connected("postgres://a@localhost/shop?connect_timeout=-1"), "postgres: connect_timeout must be a whole number, not \"-1\"")
   assert_eq(connected("postgres://a@localhost/shop?sslmode"), "postgres: sslmode must be disable, prefer or require, not \"\"")
@@ -319,23 +319,23 @@ fn nothing() -> Bytes {
 }
 
 fn test_servers_without_tls() {
-  assert_eq(against(55501, "?sslmode=require", ["N".to_bytes()]), "postgres: the server at 127.0.0.1:55501 doesn't accept TLS, and sslmode=require asks for it")
-  assert_eq(against(55502, "", ["N".to_bytes(), auth(0, nothing()) + ready(), nothing()]), "connected, then postgres: the server closed the connection")
-  assert_eq(against(55503, "", ["SX".to_bytes()]), "postgres: the server at 127.0.0.1:55503 didn't answer the TLS request as PostgreSQL does")
-  assert_eq(against(55504, "", [nothing()]), "postgres: the server at 127.0.0.1:55504 didn't answer the TLS request as PostgreSQL does")
+  assert_eq(against(25501, "?sslmode=require", ["N".to_bytes()]), "postgres: the server at 127.0.0.1:25501 doesn't accept TLS, and sslmode=require asks for it")
+  assert_eq(against(25502, "", ["N".to_bytes(), auth(0, nothing()) + ready(), nothing()]), "connected, then postgres: the server closed the connection")
+  assert_eq(against(25503, "", ["SX".to_bytes()]), "postgres: the server at 127.0.0.1:25503 didn't answer the TLS request as PostgreSQL does")
+  assert_eq(against(25504, "", [nothing()]), "postgres: the server at 127.0.0.1:25504 didn't answer the TLS request as PostgreSQL does")
 }
 
 fn test_odd_logins() {
   let off = "?sslmode=disable"
-  assert_eq(against(55511, off, [auth(7, nothing())]), "postgres: the server asks for a login method BinX doesn't support (code 7): use scram-sha-256, md5 or password in pg_hba.conf")
-  assert_eq(against(55512, off, [auth(10, postgres.cstr("SCRAM-SHA-256-PLUS") + postgres.zero())]), "postgres: the server offers no login method BinX knows (SCRAM-SHA-256-PLUS)")
-  assert_eq(against(55513, off, [auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()), auth(11, "r=someone-else,i=4096".to_bytes())]), "postgres: the server's SCRAM answer is not valid")
-  assert_eq(against(55514, off, [nothing()]), "postgres: the server closed the connection")
-  assert_eq(against(55515, off, ["R".to_bytes() + postgres.int32(2)]), "postgres: the server sent a malformed message")
-  assert_eq(against(55516, off, [auth(0, nothing()), nothing()]), "postgres: the server closed the connection")
+  assert_eq(against(25511, off, [auth(7, nothing())]), "postgres: the server asks for a login method BinX doesn't support (code 7): use scram-sha-256, md5 or password in pg_hba.conf")
+  assert_eq(against(25512, off, [auth(10, postgres.cstr("SCRAM-SHA-256-PLUS") + postgres.zero())]), "postgres: the server offers no login method BinX knows (SCRAM-SHA-256-PLUS)")
+  assert_eq(against(25513, off, [auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()), auth(11, "r=someone-else,i=4096".to_bytes())]), "postgres: the server's SCRAM answer is not valid")
+  assert_eq(against(25514, off, [nothing()]), "postgres: the server closed the connection")
+  assert_eq(against(25515, off, ["R".to_bytes() + postgres.int32(2)]), "postgres: the server sent a malformed message")
+  assert_eq(against(25516, off, [auth(0, nothing()), nothing()]), "postgres: the server closed the connection")
   let full = postgres.message(69, "SFATAL".to_bytes() + postgres.zero() + "C53300".to_bytes() + postgres.zero() + "Msorry, too many clients already".to_bytes() + postgres.zero() + postgres.zero())
-  assert_eq(against(55517, off, [auth(0, nothing()) + full]), "postgres: sorry, too many clients already [53300]")
-  assert_eq(against(55518, off, [postgres.message(69, postgres.zero())]), "postgres: error [?????]")
+  assert_eq(against(25517, off, [auth(0, nothing()) + full]), "postgres: sorry, too many clients already [53300]")
+  assert_eq(against(25518, off, [postgres.message(69, postgres.zero())]), "postgres: error [?????]")
 }
 
 // A pretend server that knows SCRAM but not the password: it can't prove
@@ -359,11 +359,11 @@ fn impostor(l: net.Listener) {
 }
 
 fn test_a_server_that_doesnt_know_the_password() {
-  match net.listen(55521) {
-    none -> panic("port 55521 is taken")
+  match net.listen(25521) {
+    none -> panic("port 25521 is taken")
     some(l) -> {
       spawn impostor(l)
-      match postgres.connect("postgres://ana:secret@127.0.0.1:55521/shop?sslmode=disable") {
+      match postgres.connect("postgres://ana:secret@127.0.0.1:25521/shop?sslmode=disable") {
         ok(_) -> panic("connected to an impostor")
         err(e) -> assert_eq(e.message, "postgres: the server couldn't prove it knows the password: it may not be the real server")
       }

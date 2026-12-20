@@ -1,0 +1,196 @@
+// Several servers in one address, and shards. Run with ./test.sh: the
+// server on 127.0.0.1:55432, its standby on 55433.
+
+import postgres
+
+let USER = "scram_user:p%40ss%3Aw%2Frd%20%C3%A9"
+let PRIMARY = "127.0.0.1:55432"
+let STANDBY = "127.0.0.1:55433"
+
+fn standby_of(db: postgres.Conn) -> Bool! {
+  db.one("select pg_is_in_recovery() as r", [])?.bool("r") ?? false
+}
+
+fn at(hosts: String, settings: String) -> postgres.Conn! {
+  let more = if settings == "" { "" } else { "&{settings}" }
+  postgres.connect("postgres://{USER}@{hosts}/shop?sslmode=disable{more}")
+}
+
+// ------------------------------------------------------------ several servers
+
+fn test_the_first_server_that_answers() -> ! {
+  // Nothing listens on port 1: the next one is used.
+  let db = at("127.0.0.1:1,{PRIMARY}", "connect_timeout=2")?
+  assert_eq(standby_of(db)?, false)
+  db.close()
+
+  match at("127.0.0.1:1,127.0.0.1:2", "") {
+    ok(_) -> panic("nothing answers")
+    err(e) -> assert(e.message.starts_with("postgres: no server in the address will do (target_session_attrs=any): postgres: "))
+  }
+}
+
+fn test_the_kind_of_server() -> ! {
+  // Writes: the primary, wherever it is in the list.
+  for attrs in ["read-write", "primary"] {
+    let db = at("{STANDBY},{PRIMARY}", "target_session_attrs={attrs}")?
+    assert_eq(standby_of(db)?, false)
+    db.close()
+  }
+
+  // Any server: the first.
+  let first = at("{STANDBY},{PRIMARY}", "target_session_attrs=any")?
+  assert_eq(standby_of(first)?, true)
+  first.close()
+
+  // A server that can't say what it is isn't used.
+  match postgres.connect("postgres://limited_user:limited%20secret@{PRIMARY}/shop?sslmode=disable&target_session_attrs=primary") {
+    ok(_) -> panic("a server that couldn't say")
+    err(e) -> assert_eq(e.message, "postgres: no server in the address will do (target_session_attrs=primary): postgres: {PRIMARY} isn't a primary")
+  }
+
+  // Reads from a standby.
+  for attrs in ["read-only", "standby", "prefer-standby"] {
+    let db = at("{PRIMARY},{STANDBY}", "target_session_attrs={attrs}")?
+    assert_eq(standby_of(db)?, true)
+    db.close()
+  }
+
+  // prefer-standby takes the primary when no standby answers; standby
+  // alone doesn't.
+  let db = at("127.0.0.1:1,{PRIMARY}", "target_session_attrs=prefer-standby")?
+  assert_eq(standby_of(db)?, false)
+  db.close()
+  match at(PRIMARY, "target_session_attrs=standby") {
+    ok(_) -> panic("a primary as a standby")
+    err(e) -> assert_eq(e.message, "postgres: no server in the address will do (target_session_attrs=standby): postgres: {PRIMARY} isn't a standby")
+  }
+  match at(STANDBY, "target_session_attrs=read-write") {
+    ok(_) -> panic("a standby for writes")
+    err(e) -> assert_eq(e.message, "postgres: no server in the address will do (target_session_attrs=read-write): postgres: {STANDBY} isn't accepting writes")
+  }
+  match at(STANDBY, "target_session_attrs=primary") {
+    ok(_) -> panic("a standby as a primary")
+    err(e) -> assert(e.message.ends_with("isn't a primary"))
+  }
+  match at(PRIMARY, "target_session_attrs=read-only") {
+    ok(_) -> panic("a primary as read-only")
+    err(e) -> assert(e.message.ends_with("isn't read-only"))
+  }
+
+  // A pool follows the same rule for each connection.
+  let p = postgres.pool("postgres://{USER}@{PRIMARY},{STANDBY}/shop?sslmode=disable&target_session_attrs=standby", 2)?
+  assert_eq(standby_of(p)?, true)
+  p.close()
+}
+
+fn test_spreading_connections() -> ! {
+  var seen: Map[String, Bool] = {}
+  for i in 0..40 {
+    let db = at("{PRIMARY},{STANDBY}", "load_balance_hosts=random")?
+    seen["{standby_of(db)?}"] = true
+    db.close()
+  }
+  assert_eq(seen.len(), 2)
+
+  // Without it, the first that answers, every time.
+  for i in 0..5 {
+    let db = at("{PRIMARY},{STANDBY}", "load_balance_hosts=disable")?
+    assert_eq(standby_of(db)?, false)
+    db.close()
+  }
+}
+
+fn test_address_settings_refused() -> ! {
+  match at(PRIMARY, "target_session_attrs=fastest") {
+    ok(_) -> panic("an unknown kind")
+    err(e) -> assert_eq(e.message, "postgres: target_session_attrs must be any, read-write, read-only, primary, standby or prefer-standby, not \"fastest\"")
+  }
+  match at(PRIMARY, "load_balance_hosts=yes") {
+    ok(_) -> panic("an unknown way to balance")
+    err(e) -> assert_eq(e.message, "postgres: load_balance_hosts must be disable or random, not \"yes\"")
+  }
+  match at("{PRIMARY},127.0.0.1:99999", "") {
+    ok(_) -> panic("a bad port")
+    err(e) -> assert_eq(e.message, "postgres: the port in the address must be a number from 1 to 65535")
+  }
+
+}
+
+// ------------------------------------------------------------ shards
+
+fn shards() -> postgres.Shards {
+  let urls = [
+    "postgres://{USER}@{PRIMARY}/shard_1?sslmode=disable",
+    "postgres://{USER}@{PRIMARY}/shard_2?sslmode=disable",
+    "postgres://{USER}@{PRIMARY}/shard_3?sslmode=disable",
+  ]
+  match postgres.shards(urls, 2) {
+    err(e) -> panic(e.message)
+    ok(s) -> s
+  }
+}
+
+fn test_rows_spread_over_the_shards() -> ! {
+  let db = shards()
+  for shard in db.all() {
+    shard.run("drop table if exists orders; create table orders (customer text, total numeric)")?
+  }
+
+  // Each customer's orders on its shard, in one transaction.
+  for i in 0..60 {
+    let c = "customer-{i}"
+    db.on(c).transaction(fn(tx: postgres.Conn) -> ! {
+      tx.exec("insert into orders values ($1, 10)", [c])?
+      tx.exec("insert into orders values ($1, 5)", [c])?
+    })?
+  }
+
+  var total = 0
+  for shard in db.all() {
+    let n = shard.one("select count(*) as n from orders", [])?.int("n") ?? 0
+    assert(n > 0)
+    total += n
+  }
+  assert_eq(total, 120)
+
+  // Every customer found where it was put, by a second list in another
+  // order.
+  let again = postgres.shards([
+    "postgres://{USER}@{PRIMARY}/shard_3?sslmode=disable",
+    "postgres://{USER}@{PRIMARY}/shard_1?sslmode=disable",
+    "postgres://{USER}@{PRIMARY}/shard_2?sslmode=disable",
+  ], 1)?
+  for i in 0..60 {
+    let c = "customer-{i}"
+    assert_eq(again.shard_of(c), db.shard_of(c))
+    assert_eq(again.on(c).one("select sum(total)::int as t from orders where customer = $1", [c])?.int("t") ?? 0, 15)
+  }
+  assert(db.shard_of("customer-1").starts_with("{PRIMARY}/shard_"))
+  again.close()
+  db.close()
+}
+
+fn test_shards_refused() -> ! {
+  match postgres.shards([], 1) {
+    ok(_) -> panic("no shards")
+    err(e) -> assert_eq(e.message, "postgres: shards need at least one database")
+  }
+  let one = "postgres://{USER}@{PRIMARY}/shard_1?sslmode=disable"
+  match postgres.shards([one, one], 1) {
+    ok(_) -> panic("a database twice")
+    err(e) -> assert_eq(e.message, "postgres: the database {PRIMARY}/shard_1 is listed twice")
+  }
+  match postgres.shards([one, "mysql://x"], 1) {
+    ok(_) -> panic("a bad address")
+    err(e) -> assert(e.message.starts_with("postgres: the address must start with postgres://"))
+  }
+  match postgres.shards([one, "postgres://{USER}@127.0.0.1:1/x"], 1) {
+    ok(_) -> panic("a database down")
+    err(e) -> assert(e.message.starts_with("postgres: "))
+  }
+  match postgres.shards([one], 0) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert_eq(e.message, "postgres: a pool needs at least 1 connection, got 0")
+  }
+}

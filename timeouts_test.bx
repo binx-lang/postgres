@@ -103,11 +103,11 @@ fn deaf(l: net.Listener) {
 }
 
 fn test_a_server_that_never_answers_the_login() {
-  let l = net.listen(55541) ?? panic("port 55541 is taken")
+  let l = net.listen(25541) ?? panic("port 25541 is taken")
   spawn mute(l)
 
   let t0 = time.now_ms()
-  match postgres.connect("postgres://ana@127.0.0.1:55541/shop?sslmode=disable&connect_timeout=1") {
+  match postgres.connect("postgres://ana@127.0.0.1:25541/shop?sslmode=disable&connect_timeout=1") {
     ok(_) -> panic("logged in to a mute server")
     err(e) -> {
       assert_eq(e.message, "postgres: no answer in time: close this connection")
@@ -118,10 +118,10 @@ fn test_a_server_that_never_answers_the_login() {
 }
 
 fn test_a_server_that_ignores_the_cancel() {
-  let l = net.listen(55542) ?? panic("port 55542 is taken")
+  let l = net.listen(25542) ?? panic("port 25542 is taken")
   spawn deaf(l)
 
-  match postgres.connect("postgres://ana@127.0.0.1:55542/shop?sslmode=disable&timeout=200") {
+  match postgres.connect("postgres://ana@127.0.0.1:25542/shop?sslmode=disable&timeout=200") {
     err(e) -> panic(e.message)
     ok(c) -> {
       assert_eq(c.pid, 77)

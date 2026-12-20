@@ -39,6 +39,8 @@ An example that uses most of it: [examples/cities.bx](examples/cities.bx).
 - [Transactions](#transactions)
 - [Prepared statements](#prepared-statements)
 - [The pool](#the-pool)
+- [Several servers: failover and standbys](#several-servers-failover-and-standbys)
+- [Shards](#shards)
 - [COPY](#copy)
 - [LISTEN and NOTIFY](#listen-and-notify)
 - [Time limits and cancelling](#time-limits-and-cancelling)
@@ -60,7 +62,7 @@ postgres://user:password@host:port/database?sslmode=require&connect_timeout=5
 |---|---|---|
 | `user` | required | |
 | `password` | none | Escape special characters: `@` is `%40`, `:` is `%3A`, `/` is `%2F`. |
-| `host` | `localhost` | A name, an IPv4 address, or an IPv6 one in brackets: `[::1]`. |
+| `host` | `localhost` | A name, an IPv4 address, or an IPv6 one in brackets: `[::1]`. Several `host:port`, separated by commas, for [failover and standbys](#several-servers-failover-and-standbys). |
 | `port` | `5432` | |
 | `database` | the user's name | |
 
@@ -74,6 +76,8 @@ Settings after the `?`:
 | `timeout` | none | Milliseconds to wait for each answer; past it, the statement is cancelled. See [time limits](#time-limits-and-cancelling). |
 | `statement_timeout` | the server's | Milliseconds the server lets a statement run (PostgreSQL's own setting). |
 | `application_name` | none | The name the server shows for this connection, in `pg_stat_activity`. |
+| `target_session_attrs` | `any` | Which of several servers will do: `any`, `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. See [several servers](#several-servers-failover-and-standbys). |
+| `load_balance_hosts` | `disable` | `random`: try the servers in a random order, so connections spread over them. |
 | `search_path` | none | The schemas table names are looked up in, like `app,public` (sent when connecting, as libpq's `options=-c search_path=...` and pgx's `search_path` do). |
 
 A setting the package doesn't know is refused, with the list of the ones it knows, so a typo is never silently ignored.
@@ -185,6 +189,60 @@ for request in requests {
 - `db.close()` on the pool closes all of its connections. Processes still waiting for one get `Unavailable` ("the pool is closed").
 
 Without a pool, a connection serves one process at a time: give each process its own, or use a pool.
+
+## Several servers: failover and standbys
+
+An address may name several servers, as libpq, pgx and tokio-postgres allow. The first that answers, and is of the kind asked for, is used:
+
+```
+// Writes: whichever server is the primary now (after a failover too).
+let db = postgres.pool("postgres://app:secret@db-1:5432,db-2:5432/shop?target_session_attrs=read-write", 10)
+
+// Reads: the standbys, spread over them; the primary if none answers.
+let reads = postgres.pool("postgres://app:secret@db-1:5432,db-2:5432,db-3:5432/shop?target_session_attrs=prefer-standby&load_balance_hosts=random", 10)
+```
+
+| `target_session_attrs` | A server will do when |
+|---|---|
+| `any` | it answers |
+| `read-write` | it accepts writes (`transaction_read_only` is off) |
+| `read-only` | it doesn't |
+| `primary` | it isn't a standby (`pg_is_in_recovery()` is false) |
+| `standby` | it is one |
+| `prefer-standby` | it is a standby; when none answers, any server |
+
+Every new connection, including each one a pool opens, makes this choice again, so a pool follows a failover by itself. A standby can be a little behind its primary: send it only reads that can be. When no server will do, the connection fails with `Unavailable`, saying why the last one didn't.
+
+## Shards
+
+For data too large or too busy for one server, rows can be spread over several databases by a key (a customer, a tenant, a city), each database with its own pool:
+
+```
+let db = postgres.shards([
+  "postgres://app:secret@db-1:5432/shop",
+  "postgres://app:secret@db-2:5432/shop",
+  "postgres://app:secret@db-3:5432/shop",
+], 10)?
+
+db.on(customer_id).exec("insert into orders (customer_id, total) values ($1, $2)", [customer_id, "42.50"])?
+
+db.on(customer_id).transaction(fn(tx: postgres.Conn) -> ! {
+  tx.exec("update customers set orders = orders + 1 where id = $1", [customer_id])?
+  tx.exec("insert into orders (customer_id, total) values ($1, $2)", [customer_id, "42.50"])?
+})?
+
+for shard in db.all() {
+  shard.run("create index if not exists orders_by_day on orders (day)")?   // migrations: on each
+}
+```
+
+- `db.on(key)` is the pool of the database holding that key: everything about one key lives there, so transactions, joins and foreign keys on it work as on one server. Nothing spans two databases; a report over all of them runs `db.all()` one by one.
+- A key's database comes from the key and the databases' names (`host:port/database`), by rendezvous hashing: every program with the same list finds the same database, whatever the list's order. `db.shard_of(key)` says which.
+- **A database that is down is never replaced by another**: its keys fail with `Unavailable` until it's back. Writing them elsewhere would split one customer's rows over two databases.
+- Adding a database moves about one key in n to it (and only to it): copy those rows over before switching to the new list, using `shard_of` on the new list to find them.
+- Each address can name several servers (above), so each shard can have its own standbys and failover.
+
+[Citus](https://www.citusdata.com/), a PostgreSQL extension, shards inside the database instead: to its clients it is one PostgreSQL server, with nothing to change in the program.
 
 ## COPY
 
@@ -312,7 +370,7 @@ PG_VERSION=15 ./test.sh   # another version
 ./test.sh --all           # 14 to 18, one after the other
 ```
 
-`test.sh` starts PostgreSQL in Docker with TLS (the compiler's test certificates in `testdata/`) and one user per login method, runs every test with coverage, then runs [examples/cities.bx](examples/cities.bx). Less than 100% of the package's lines run is a failure.
+`test.sh` starts PostgreSQL in Docker with TLS (the compiler's test certificates in `testdata/`) and one user per login method, plus a standby streaming from it (for `target_session_attrs`) and three databases for shards, runs every test with coverage, then runs [examples/cities.bx](examples/cities.bx). Less than 100% of the package's lines run is a failure.
 
 The tests cover every login method, wrong passwords, TLS refused and accepted, values, NULLs, every type, server errors and their kinds, transactions and savepoints, prepared statements, COPY both ways, notifications, cancelling and time limits, and a pool shared by 20 processes with connections killed under it. Pretend servers misbehave on purpose: one that can't prove it knows the password, malformed messages, connections dropped halfway, a server that never answers.
 

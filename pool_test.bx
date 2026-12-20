@@ -269,16 +269,16 @@ fn one_shot(l: net.Listener) {
 }
 
 fn test_a_pool_that_cant_open_more() -> ! {
-  let l = net.listen(55551) ?? panic("port 55551 is taken")
+  let l = net.listen(25551) ?? panic("port 25551 is taken")
   spawn one_shot(l)
-  let db = postgres.pool("postgres://ana@127.0.0.1:55551/shop?sslmode=disable", 2)
+  let db = postgres.pool("postgres://ana@127.0.0.1:25551/shop?sslmode=disable", 2)
   time.sleep(100)
   l.close_listener()
 
   let first = db.acquire()
   match db.acquire() {
     ok(_) -> panic("opened a second connection to a closed port")
-    err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:55551: connection refused (nothing is listening on that port)")
+    err(e) -> assert_eq(e.message, "postgres: could not connect to 127.0.0.1:25551: connection refused (nothing is listening on that port)")
   }
   first.close()
   db.close()

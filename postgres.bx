@@ -39,6 +39,7 @@
 
 import base64
 import crypto
+import math
 import net
 import process
 import time
@@ -1240,7 +1241,59 @@ type Config {
   // The schemas a name is looked up in ("" for the server's default).
   search_path: String
 
+  // Every server in the address (host1:5432,host2:5432), tried in order;
+  // the first is also `host` and `port`.
+  hosts: List[Place]
+
+  // Which server will do (libpq's target_session_attrs): any, read-write,
+  // read-only, primary, standby or prefer-standby.
+  session: String
+
+  // load_balance_hosts=random: the servers in a random order, so
+  // connections spread over them.
+  balance: Bool
+
+  /*
+    A connection to the first server in the address that answers and is of
+    the kind asked for. Tried in order (or in a random one with
+    load_balance_hosts=random); with prefer-standby, standbys first, then
+    any server.
+  */
   fn open(self) -> Conn! {
+    if self.hosts.len() <= 1 and self.session == "any" {
+      return self.open_one()
+    }
+
+    var order = self.hosts
+    if self.balance {
+      order = shuffled(order)
+    }
+    let passes = if self.session == "prefer-standby" { ["standby", "any"] } else { [self.session] }
+
+    var why = ""
+    for want in passes {
+      for p in order {
+        var c = self
+        c.host = p.host
+        c.port = p.port
+
+        let conn = c.open_one() catch e {
+          why = e.message
+          continue
+        }
+        if server_is(conn, want) {
+          return conn
+        }
+        conn.close()
+        why = "postgres: {p.host}:{p.port} isn't {kind_name(want)}"
+      }
+    }
+
+    Unavailable("postgres: no server in the address will do (target_session_attrs={self.session}): {why}")
+  }
+
+  // One server: `host` and `port`.
+  fn open_one(self) -> Conn! {
     let tcp = self.reach()
 
     if self.ssl == "disable" {
@@ -1312,6 +1365,27 @@ type Config {
     } else if key == "search_path" {
       c.search_path = value
 
+    } else if key == "target_session_attrs" {
+      let known = match value {
+        "any" -> true
+        "read-write" -> true
+        "read-only" -> true
+        "primary" -> true
+        "standby" -> true
+        "prefer-standby" -> true
+        _ -> false
+      }
+      if not known {
+        return Invalid("postgres: target_session_attrs must be any, read-write, read-only, primary, standby or prefer-standby, not \"{value}\"")
+      }
+      c.session = value
+
+    } else if key == "load_balance_hosts" {
+      if value != "disable" and value != "random" {
+        return Invalid("postgres: load_balance_hosts must be disable or random, not \"{value}\"")
+      }
+      c.balance = value == "random"
+
     } else if key == "connect_timeout" or key == "statement_timeout" or key == "timeout" {
       let n = value.to_int() ?? -1
       if n < 0 {
@@ -1328,7 +1402,7 @@ type Config {
       }
 
     } else {
-      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path)")
+      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts)")
     }
 
     c
@@ -1732,6 +1806,125 @@ fn pool(url: String, size: Int) -> Conn! {
   spawn keep(box, cfg, size, first)
 
   Conn(Pooled(box), cfg, 0, 0, first.version, -1, none, none)
+}
+
+// ================================================================ shards
+
+/*
+  Rows spread over several databases by a key (a customer, a city, a
+  tenant), each with its own pool: sharding done by the program, for data
+  too large or too busy for one server.
+
+    let db = postgres.shards([
+      "postgres://app:secret@db-1:5432/shop",
+      "postgres://app:secret@db-2:5432/shop",
+    ], 10)?
+
+    db.on(customer_id).exec("insert into orders (customer_id, total) values ($1, $2)", [customer_id, "42.50"])?
+    db.on(customer_id).transaction(fn(tx: postgres.Conn) -> ! { ... })?
+
+    for shard in db.all() {
+      shard.exec("create index if not exists orders_by_day on orders (day)", [])?
+    }
+
+  Everything about one key lives on one database, so a transaction, a
+  join or a foreign key on it works as on a single server; nothing spans
+  two (there is no query across shards: run it on each, with `all`).
+
+  A key's database comes from its name and the databases' names
+  (host:port/database), by rendezvous hashing: every program with the same
+  list finds the same one, in any order. A database that is down is never
+  replaced by another: its keys fail with Unavailable until it's back,
+  since writing them elsewhere would split their rows. Adding a database
+  moves about 1/n of the keys to it: copy them first (`shard_of` says where
+  each key goes).
+*/
+fn shards(urls: List[String], size: Int) -> Shards! {
+  if urls.len() == 0 {
+    return Invalid("postgres: shards need at least one database")
+  }
+
+  var names: List[String] = []
+  var pools: Map[String, Conn] = {}
+  for url in urls {
+    let cfg = parse_url(url) catch e {
+      close_all(pools)
+      return e
+    }
+    let name = "{cfg.host}:{cfg.port}/{cfg.database}"
+    if pools.has(name) {
+      close_all(pools)
+      return Invalid("postgres: the database {name} is listed twice")
+    }
+    let p = pool(url, size) catch e {
+      close_all(pools)
+      return e
+    }
+    names.push(name)
+    pools[name] = p
+  }
+
+  Shards(names, pools)
+}
+
+type Shards {
+  names: List[String]
+  pools: Map[String, Conn]
+
+  // The pool of the database holding `key`.
+  fn on(self, key: String) -> Conn {
+    self.pools[self.shard_of(key)] ?? panic("postgres: a shard without a pool")
+  }
+
+  // The name (host:port/database) of the database holding `key`.
+  fn shard_of(self, key: String) -> String {
+    var best = ""
+    var top = -1
+    for n in self.names {
+      // 63 bits from two hashes: a tie would need both to match.
+      let score = ((fnv32("{n}\n{key}") >> 1) << 32) | fnv32("{key}\n{n}")
+      if score > top {
+        top = score
+        best = n
+      }
+    }
+    best
+  }
+
+  // Every database's pool, in the order given.
+  fn all(self) -> List[Conn] {
+    var out: List[Conn] = []
+    for n in self.names {
+      out.push(self.pools[n] ?? panic("postgres: a shard without a pool"))
+    }
+    out
+  }
+
+  fn close(self) {
+    close_all(self.pools)
+  }
+}
+
+private fn close_all(pools: Map[String, Conn]) {
+  for n in pools.keys() {
+    match pools[n] {
+      some(p) -> p.close()
+      none -> {}
+    }
+  }
+}
+
+// FNV-1a over 32 bits, then mixed: the same for a name everywhere,
+// forever (a key's database depends on it).
+private fn fnv32(s: String) -> Int {
+  var h = 2166136261
+  let b = s.to_bytes()
+  for i in 0..b.len() {
+    h = ((h ^ b.byte(i)) * 16777619) & 4294967295
+  }
+  h = ((h ^ (h >> 16)) * 73244475) & 4294967295
+  h = ((h ^ (h >> 16)) * 73244475) & 4294967295
+  h ^ (h >> 16)
 }
 
 // What the pool's process is asked.
@@ -2306,7 +2499,7 @@ private fn parse_url(url: String) -> Config! {
     return Invalid("postgres: the address must start with postgres://, like postgres://user:password@localhost:5432/shop")
   }
 
-  var cfg = Config("localhost", 5432, "", "", "", "prefer", "", "binx", 0, 0, 0, "")
+  var cfg = Config("localhost", 5432, "", "", "", "prefer", "", "binx", 0, 0, 0, "", [], "any", false)
 
   // The settings, after `?`.
   match rest.find("?") {
@@ -2350,11 +2543,37 @@ private fn parse_url(url: String) -> Config! {
     return Invalid("postgres: the address needs a user: postgres://user:password@host/database")
   }
 
-  // host:port, or [an IPv6 address]:port.
+  // host:port, or [an IPv6 address]:port; several, separated by commas.
+  var hosts: List[Place] = []
+  for part in rest.split(",") {
+    hosts.push(place_of(part)?)
+  }
+  cfg.hosts = hosts
+  cfg.host = hosts[0].host
+  cfg.port = hosts[0].port
+
+  if cfg.database == "" {
+    cfg.database = cfg.user
+  }
+
+  cfg
+}
+
+// A server in the address.
+type Place {
+  host: String
+  port: Int
+}
+
+// host:port, or [an IPv6 address]:port; localhost and 5432 when left out.
+private fn place_of(text: String) -> Place! {
+  var rest = text
+  var host = ""
   var port = 5432
+
   if rest.starts_with("[") {
     let close = rest.find("]") ?? rest.len()
-    cfg.host = rest.slice(1, close)
+    host = rest.slice(1, close)
     rest = rest.slice(if close < rest.len() { close + 1 } else { close }, rest.len())
     if rest.starts_with(":") {
       port = rest.slice(1, rest.len()).to_int() ?? -1
@@ -2362,26 +2581,64 @@ private fn parse_url(url: String) -> Config! {
   } else {
     let colon = last(rest, 58)
     if colon >= 0 {
-      cfg.host = rest.slice(0, colon)
+      host = rest.slice(0, colon)
       port = rest.slice(colon + 1, rest.len()).to_int() ?? -1
     } else {
-      cfg.host = rest
+      host = rest
     }
   }
 
-  if cfg.host == "" {
-    cfg.host = "localhost"
+  if host == "" {
+    host = "localhost"
   }
   if port < 1 or port > 65535 {
     return Invalid("postgres: the port in the address must be a number from 1 to 65535")
   }
-  cfg.port = port
+  Place(host, port)
+}
 
-  if cfg.database == "" {
-    cfg.database = cfg.user
+// The servers in a random order.
+private fn shuffled(xs: List[Place]) -> List[Place] {
+  var out = xs
+  var i = out.len() - 1
+  while i > 0 {
+    let j = math.random_int(0, i)
+    let t = out[i]
+    out[i] = out[j]
+    out[j] = t
+    i -= 1
   }
+  out
+}
 
-  cfg
+// Is this server of the kind asked for (target_session_attrs)? A server
+// that can't say isn't.
+private fn server_is(conn: Conn, want: String) -> Bool {
+  if want == "any" {
+    return true
+  }
+  match conn.one("select pg_catalog.pg_is_in_recovery() as standby, pg_catalog.current_setting('transaction_read_only') as ro", []) {
+    err(e) -> false
+    ok(r) -> {
+      let standby = r.bool("standby") ?? false
+      let read_only = (r.string("ro") ?? "") == "on"
+      match want {
+        "read-write" -> not read_only
+        "read-only" -> read_only
+        "primary" -> not standby
+        _ -> standby
+      }
+    }
+  }
+}
+
+private fn kind_name(want: String) -> String {
+  match want {
+    "read-write" -> "accepting writes"
+    "read-only" -> "read-only"
+    "primary" -> "a primary"
+    _ -> "a standby"
+  }
 }
 
 // The last position of byte `b` in `s`, or -1.
