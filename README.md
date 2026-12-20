@@ -74,6 +74,7 @@ Settings after the `?`:
 | `timeout` | none | Milliseconds to wait for each answer; past it, the statement is cancelled. See [time limits](#time-limits-and-cancelling). |
 | `statement_timeout` | the server's | Milliseconds the server lets a statement run (PostgreSQL's own setting). |
 | `application_name` | none | The name the server shows for this connection, in `pg_stat_activity`. |
+| `search_path` | none | The schemas table names are looked up in, like `app,public` (sent when connecting, as libpq's `options=-c search_path=...` and pgx's `search_path` do). |
 
 A setting the package doesn't know is refused, with the list of the ones it knows, so a typo is never silently ignored.
 

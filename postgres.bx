@@ -58,6 +58,9 @@ enum Link {
     var params = cstr("user") + cstr(cfg.user) + cstr("database") + cstr(cfg.database)
     params = params + cstr("client_encoding") + cstr("UTF8")
     params = params + cstr("application_name") + cstr(cfg.application)
+    if cfg.search_path != "" {
+      params = params + cstr("search_path") + cstr(cfg.search_path)
+    }
 
     // Times always come back in UTC, so reading them never depends on the
     // server's settings.
@@ -1219,7 +1222,11 @@ type Config {
   host: String
   port: Int
   user: String
+
+  // Never written out: `dump(cfg)` and logs show [hidden].
+  #[Sensitive]
   password: String
+
   database: String
   ssl: String
   ca: String
@@ -1229,6 +1236,9 @@ type Config {
   connect_timeout: Int      // reaching the server and logging in
   statement_timeout: Int    // enforced by the server, per statement
   timeout: Int              // how long BinX waits for each answer
+
+  // The schemas a name is looked up in ("" for the server's default).
+  search_path: String
 
   fn open(self) -> Conn! {
     let tcp = self.reach()
@@ -1299,6 +1309,9 @@ type Config {
     } else if key == "application_name" {
       c.application = value
 
+    } else if key == "search_path" {
+      c.search_path = value
+
     } else if key == "connect_timeout" or key == "statement_timeout" or key == "timeout" {
       let n = value.to_int() ?? -1
       if n < 0 {
@@ -1315,7 +1328,7 @@ type Config {
       }
 
     } else {
-      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name)")
+      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path)")
     }
 
     c
@@ -1390,6 +1403,8 @@ type Key {
     timeout            milliseconds BinX waits for each answer; past it, the
                        statement is cancelled and the call fails
     application_name   shown in pg_stat_activity (default: binx)
+    search_path        the schemas names are looked up in, like
+                       `app,public` (the server's default otherwise)
 */
 fn connect(url: String) -> Conn! {
   parse_url(url).open()
@@ -2291,7 +2306,7 @@ fn parse_url(url: String) -> Config! {
     return Invalid("postgres: the address must start with postgres://, like postgres://user:password@localhost:5432/shop")
   }
 
-  var cfg = Config("localhost", 5432, "", "", "", "prefer", "", "binx", 0, 0, 0)
+  var cfg = Config("localhost", 5432, "", "", "", "prefer", "", "binx", 0, 0, 0, "")
 
   // The settings, after `?`.
   match rest.find("?") {
