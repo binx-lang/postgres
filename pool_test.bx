@@ -283,3 +283,40 @@ fn test_a_pool_that_cant_open_more() -> ! {
   first.close()
   db.close()
 }
+
+// A process gives its connection back and is stopped later: the connection
+// is the pool's by then, so it stays open for the next one.
+fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
+  stopped_after_use(url())
+}
+
+fn test_a_stopped_process_doesnt_take_the_pools_tls_connection() -> ! {
+  stopped_after_use("postgres://tls_only:tls%20secret@127.0.0.1:55432/shop?sslmode=require&sslrootcert=testdata/ca.pem")
+}
+
+fn stopped_after_use(address: String) -> ! {
+  let db = postgres.pool(address, 1)
+  for _ in 0..10 {
+    let used: Channel[String] = channel()
+    let worker = spawn use_and_stay(db, used)
+    let id = used.receive() ?? "no answer"
+    time.sleep(50)  // the pool has it back
+    worker.stop()
+    let _ = worker.wait()
+    assert_eq(who(db), id)
+  }
+
+  // Only a connection can be kept, not the pool that lends it.
+  assert_eq(db.link.keep(), false)
+  db.close()
+}
+
+// The server's number for the connection that answers.
+fn who(db: postgres.Conn) -> String! {
+  "{db.one("select pg_backend_pid() as id", []).int("id") ?? 0}"
+}
+
+fn use_and_stay(db: postgres.Conn, used: Channel[String]) {
+  used.send(who(db) ?? "failed")
+  time.sleep(60_000)
+}
