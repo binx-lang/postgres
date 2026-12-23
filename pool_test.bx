@@ -184,7 +184,7 @@ fn test_a_connection_lost_during_a_call_is_replaced() -> ! {
   time.sleep(300)
   admin.exec("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'victim'", [])
 
-  let said = out.receive_within(5000) ?? "still running"
+  let said = out.receive_within(5000).value() ?? "still running"
   assert(said.starts_with("postgres: terminating connection due to administrator command") or said == "postgres: the server closed the connection", said)
 
   assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
@@ -228,10 +228,10 @@ fn test_waiting_for_a_connection() -> ! {
   let out: Channel[String] = channel()
   spawn wait_in_line(db, out)
   time.sleep(100)
-  assert_eq(out.receive_within(0) ?? "waiting", "waiting")
+  assert_eq(out.receive_within(0).value() ?? "waiting", "waiting")
 
   held.close()
-  assert_eq(out.receive_within(5000) ?? "still waiting", "ok: 1 rows")
+  assert_eq(out.receive_within(5000).value() ?? "still waiting", "ok: 1 rows")
   db.close()
 }
 
@@ -244,7 +244,7 @@ fn test_closing_a_pool_while_processes_wait() -> ! {
   time.sleep(100)
 
   db.close()
-  assert_eq(out.receive_within(5000) ?? "still waiting", "postgres: the pool is closed")
+  assert_eq(out.receive_within(5000).value() ?? "still waiting", "postgres: the pool is closed")
 
   // Late callers are told too, and the lent connection closes on return.
   assert_eq(rows_message(db.query("select 1", [])), "postgres: the pool is closed")

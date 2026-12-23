@@ -106,7 +106,7 @@ fn test_listen_and_notify() -> ! {
   let c = db()
 
   c.notify("new orders", "42")
-  let note = orders.notes.receive_within(5000) ?? postgres.Notification("", "", 0)
+  let note = orders.notes.receive_within(5000).value() ?? postgres.Notification("", "", 0)
   assert_eq(note.channel, "new orders")
   assert_eq(note.payload, "42")
   assert(note.pid > 0, "no sender pid")
@@ -114,13 +114,13 @@ fn test_listen_and_notify() -> ! {
   // Inside a transaction: sent when it commits.
   c.begin()
   c.notify("refunds", "7")
-  assert_eq((orders.notes.receive_within(300) ?? postgres.Notification("", "none yet", 0)).payload, "none yet")
+  assert_eq((orders.notes.receive_within(300).value() ?? postgres.Notification("", "none yet", 0)).payload, "none yet")
   c.commit()
-  assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "", 0)).payload, "7")
+  assert_eq((orders.notes.receive_within(5000).value() ?? postgres.Notification("", "", 0)).payload, "7")
 
   // Stopping closes the channel (within half a second).
   orders.stop()
-  assert_eq((orders.notes.receive_within(3000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
+  assert_eq((orders.notes.receive_within(3000).value() ?? postgres.Notification("", "closed", 0)).payload, "closed")
   c.close()
 }
 
@@ -133,7 +133,7 @@ fn test_a_listener_ends_when_the_server_does() -> ! {
   let _ = orders.notes.receive_within(5000)
   c.exec("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'listener'", [])
 
-  assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
+  assert_eq((orders.notes.receive_within(5000).value() ?? postgres.Notification("", "closed", 0)).payload, "closed")
   c.close()
 }
 
@@ -170,6 +170,6 @@ fn test_a_listener_ends_on_garbage() -> ! {
   let l = net.listen(25531) ?? panic("port 25531 is taken")
   spawn garbled(l)
   let orders = postgres.listen("postgres://ana@127.0.0.1:25531/shop?sslmode=disable", ["orders"])
-  assert_eq((orders.notes.receive_within(5000) ?? postgres.Notification("", "closed", 0)).payload, "closed")
+  assert_eq((orders.notes.receive_within(5000).value() ?? postgres.Notification("", "closed", 0)).payload, "closed")
   l.close_listener()
 }

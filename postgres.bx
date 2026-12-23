@@ -802,7 +802,7 @@ type Conn {
 
     while true {
       // Asked to stop?
-      match quit.receive_within(0) {
+      match quit.receive_within(0).value() {
         some(_) -> {
           self.close()
           notes.close()
