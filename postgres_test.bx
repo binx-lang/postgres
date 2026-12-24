@@ -223,7 +223,7 @@ fn test_reading_rows_wrongly_stops_the_program() {
   let c = db()
   let r = rows(c, "select 'abc' as word", [])
   c.close()
-  r[0].int("word")
+  let _ = r[0].int("word")
 }
 
 // test-panic: postgres: no column "c" in this row (its columns: a, b)
@@ -231,7 +231,7 @@ fn test_missing_column() {
   let c = db()
   let r = rows(c, "select 1 as a, 2 as b", [])
   c.close()
-  r[0].string("c")
+  let _ = r[0].string("c")
 }
 
 // test-panic: postgres: column "v" holds "x", not a Float
@@ -239,7 +239,7 @@ fn test_wrong_float() {
   let c = db()
   let r = rows(c, "select 'x' as v", [])
   c.close()
-  r[0].float("v")
+  let _ = r[0].float("v")
 }
 
 // test-panic: postgres: column "v" holds "x", not a Decimal
@@ -247,7 +247,7 @@ fn test_wrong_decimal() {
   let c = db()
   let r = rows(c, "select 'x' as v", [])
   c.close()
-  r[0].decimal("v")
+  let _ = r[0].decimal("v")
 }
 
 // test-panic: postgres: column "v" holds "yes", not a Bool
@@ -255,7 +255,7 @@ fn test_wrong_bool() {
   let c = db()
   let r = rows(c, "select 'yes' as v", [])
   c.close()
-  r[0].bool("v")
+  let _ = r[0].bool("v")
 }
 
 // ------------------------------------------------------------ odd servers
@@ -274,10 +274,10 @@ fn fake(l: net.Listener, answers: List[Bytes]) {
           c.close()
           return
         }
-        c.read_bytes()
+        let _ = c.read_bytes()
         c.write_bytes(a)
       }
-      c.read_bytes()
+      let _ = c.read_bytes()
       c.close()
     }
   }
@@ -344,15 +344,15 @@ fn impostor(l: net.Listener) {
   match l.accept() {
     none -> {}
     some(c) -> {
-      c.read_bytes()
+      let _ = c.read_bytes()
       c.write_bytes(auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()))
       let first = c.read_bytes() ?? nothing()
       // The client's nonce: the last 24 characters of "n,,n=,r=<nonce>".
       let nonce = first.slice(first.len() - 24, first.len()).to_string() ?? ""
       c.write_bytes(auth(11, "r={nonce}server,s=c2FsdA==,i=1".to_bytes()))
-      c.read_bytes()
+      let _ = c.read_bytes()
       c.write_bytes(auth(12, "v=bm90IGEgcHJvb2Y=".to_bytes()))
-      c.read_bytes()
+      let _ = c.read_bytes()
       c.close()
     }
   }
