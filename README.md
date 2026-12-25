@@ -339,7 +339,7 @@ let db = postgres.pool(url, 10)?.traced(observe.db_start, observe.db_end)
 
 **Values can't change a query.** They travel separately from the SQL (PostgreSQL's extended protocol), so whatever a value contains, it's only ever a value: `x'; drop table users; --` is stored as that text. Always pass values as `$1`, `$2`...
 
-**SQL built from text is still yours to get right.** This is unsafe, as in any language:
+**Never paste a value into the SQL.** That's how SQL injection happens, in any language:
 
 ```
 db.query("select * from users where name = '{name}'", [])      // don't
