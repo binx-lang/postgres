@@ -352,6 +352,15 @@ Names (tables, columns) can't be `$1` values in SQL. When a name comes from outs
 db.run("create table {postgres.identifier(table)} (id int)")
 ```
 
+**And the compiler checks it.** The SQL of every function here takes only text your program wrote itself, so this doesn't build:
+
+```
+db.query("select * from users where email = '{email}'", [])
+error: this has text that the program didn't write, and `Conn.query` reads it as SQL
+```
+
+A query can still be put together from pieces, as long as each piece is yours: literals, constants, numbers, and `postgres.identifier(name)`, which quotes a name. A function of yours that takes a piece of SQL says so with `@sql(name)` above it. See [Text that is code](https://binx-lang.org/docs/attributes#text-that-is-code).
+
 ## PostgreSQL versions
 
 The package speaks version 3.0 of PostgreSQL's protocol. Every server since PostgreSQL 7.4 (2003) speaks it, and new versions add messages without changing the old ones. To keep working with versions that don't exist yet, the package:

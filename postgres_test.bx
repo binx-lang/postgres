@@ -50,6 +50,7 @@ fn must(r: Int!) {
   }
 }
 
+@sql(sql)
 fn rows(c: postgres.Conn, sql: String, params: List[String?]) -> List[postgres.Row] {
   match c.query(sql, params) {
     err(e) -> panic(e.message)

@@ -361,12 +361,14 @@ type Conn {
 
   // Runs one statement with its values ($1, $2, ...; none is NULL) and gives
   // its rows.
+  @sql(sql)
   fn query(self, sql: String, params: List[String?]) -> List[Row]! {
     self.execute(sql, params)?.rows
   }
 
   // Runs one statement and gives its only row: NotFound when it gives none,
   // Conflict when it gives more than one.
+  @sql(sql)
   fn one(self, sql: String, params: List[String?]) -> Row! {
     let rows = self.query(sql, params)
 
@@ -382,12 +384,14 @@ type Conn {
 
   // Runs one statement with its values and gives how many rows it changed
   // (inserted, updated or deleted).
+  @sql(sql)
   fn exec(self, sql: String, params: List[String?]) -> Int! {
     self.execute(sql, params)?.affected
   }
 
   // Runs SQL without values: one statement or several, separated by `;`
   // (migrations, settings). Gives how many rows the last one changed.
+  @sql(sql)
   fn run(self, sql: String) -> Int! {
     match self.link {
       Pooled(box) -> {
@@ -411,6 +415,7 @@ type Conn {
     n
   }
 
+  @sql(sql)
   fn run_now(self, sql: String) -> Int! {
     // The simple query protocol ("Q"): the only one that takes several
     // statements at once.
@@ -419,6 +424,7 @@ type Conn {
     self.outcome([], [])?.affected
   }
 
+  @sql(sql)
   fn execute(self, sql: String, params: List[String?]) -> Outcome! {
     match self.link {
       Pooled(box) -> {
@@ -442,6 +448,7 @@ type Conn {
     out
   }
 
+  @sql(sql)
   fn execute_now(self, sql: String, params: List[String?]) -> Outcome! {
     // The extended protocol, in one trip: Parse the SQL, Bind the values,
     // Describe the columns, Execute, then Sync to end it.
@@ -547,7 +554,7 @@ type Conn {
       if not has_text(["read committed", "repeatable read", "serializable"], isolation) {
         return Invalid("postgres: the isolation level is \"read committed\", \"repeatable read\" or \"serializable\", not \"{isolation}\"")
       }
-      start = "begin isolation level {isolation}"
+      start = "begin isolation level {one_checked(isolation)}"
     }
 
     // A transaction needs one connection from start to end.
@@ -599,6 +606,7 @@ type Conn {
     "idle"
   }
 
+  @sql(sql)
   fn prepare(self, sql: String) -> Statement! {
     match self.link {
       Pooled(_) -> return Invalid("postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
@@ -641,6 +649,7 @@ type Conn {
     Statement(self, name, sql, params, cols.names, cols.types, formats)
   }
 
+  @sql(sql)
   fn copy_in(self, sql: String, data: List[String]) -> Int! {
     let pieces: Channel[String] = channel()
 
@@ -654,6 +663,7 @@ type Conn {
 
   // As `copy_in`, reading the pieces from a channel until it's closed: for
   // data too big to hold at once (another process reads a file and sends it).
+  @sql(sql)
   fn copy_in_from(self, sql: String, pieces: Channel[String]) -> Int! {
     match self.link {
       Pooled(box) -> {
@@ -677,6 +687,7 @@ type Conn {
     n
   }
 
+  @sql(sql)
   fn copy_in_now(self, sql: String, pieces: Channel[String]) -> Int! {
     self.link.send(message(81, cstr(sql)))
 
@@ -713,6 +724,7 @@ type Conn {
   }
 
   // COPY ... TO STDOUT: gives everything the COPY writes, as one String.
+  @sql(sql)
   fn copy_out(self, sql: String) -> String! {
     let pieces: Channel[String] = channel()
     self.copy_out_to(sql, pieces)
@@ -728,6 +740,7 @@ type Conn {
 
   // As `copy_out`, sending each piece (usually one row) to `pieces` as it
   // arrives, for results too big to hold at once. Gives how many rows.
+  @sql(sql)
   fn copy_out_to(self, sql: String, pieces: Channel[String]) -> Int! {
     match self.link {
       Pooled(box) -> {
@@ -751,6 +764,7 @@ type Conn {
     n
   }
 
+  @sql(sql)
   fn copy_out_now(self, sql: String, pieces: Channel[String]) -> Int! {
     self.link.send(message(81, cstr(sql)))
 
@@ -1610,8 +1624,15 @@ private fn fields(body: Bytes) -> List[Bytes?] {
   On a pool, the whole transaction runs on one borrowed connection.
 */
 
+// A word that was found in a list of the ones allowed.
+@trusted(sql)
+private fn one_checked(word: String) -> String {
+  word
+}
+
 // A name for SQL, quoted: "Order" stays "Order", and a quote inside is
 // doubled, so it can't end the name early.
+@trusted(sql)
 fn identifier(name: String) -> String {
   "\"{name.replace("\"", "\"\"")}\""
 }

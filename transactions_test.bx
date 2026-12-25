@@ -12,6 +12,7 @@ fn db() -> postgres.Conn! {
   postgres.connect(url())
 }
 
+@sql(table)
 fn count(c: postgres.Conn, table: String) -> Int! {
   c.one("select count(*) as n from {table}", []).int("n") ?? -1
 }
@@ -146,6 +147,7 @@ fn test_a_transaction_commits_or_rolls_back_as_a_whole() -> ! {
 
 // ------------------------------------------------------------ server errors
 
+@sql(code)
 fn raised(c: postgres.Conn, code: String) -> String {
   match c.run("do $$ begin raise exception 'nope' using errcode = '{code}'; end $$") {
     ok(_) -> "ok"
